@@ -123,6 +123,7 @@
     <div class="set-grp">Updates</div>
     <label class="toggle set-tog" id="checkOnVortexStartLabel"><span class="sw" id="checkOnVortexStartToggle"></span><span><b>Check for updates when Vortex starts</b></span></label>
     <label class="toggle set-tog"><span class="sw" id="autoDownloadToggle"></span><span><b>Download updates automatically</b></span></label>
+    <label class="toggle set-tog" id="mo2NotesLabel" style="display:none"><span class="sw off" id="mo2NotesToggle"></span><span><b>Fill in download details for Mod Organizer 2</b><div class="muted">Saves a small <code>.meta</code> file beside each supported download. MO2 reads it to show the right mod name and offer to replace the mod you already have.</div></span></label>
     <label class="toggle set-tog" id="deleteOldLabel"><span class="sw" id="deleteOldDownloadToggle"></span><span><b>Automatically remove previous version after update</b></span></label>
     <label class="toggle set-tog"><span class="sw" id="tellNewModPacerToggle"></span><span><b>Notify when ModPacer updates are available</b></span></label>
     <div class="set-grp">Display</div>
@@ -208,6 +209,20 @@
     <div class="inline" style="justify-content:flex-end;margin-top:14px">
       <button class="btn-muted" id="adultNoBtn">No, take me back</button>
       <button class="primary" id="adultYesBtn">Yes, I am 18 or older</button>
+    </div>
+  </div>
+</div>
+
+<!-- Turning "Fill in download details for Mod Organizer 2" on asks first and names the folder the notes go into. Fixed size: the folder is one line (hover for all of it). -->
+<div id="mo2NotesOverlay" class="overlay" style="display:none">
+  <div class="card confirm-card" role="dialog" aria-labelledby="mo2NotesTitle">
+    <h2 id="mo2NotesTitle">Save <code>.meta</code> files beside your downloads?</h2>
+    <p class="hint">ModPacer will save a small <code>.meta</code> file beside each supported mod it downloads into:</p>
+    <p class="one-line-path"><code id="mo2NotesFolder"></code></p>
+    <p class="hint" id="mo2NotesNames" style="margin-top:10px">Your downloads keep their own file names.</p>
+    <div class="inline" style="justify-content:flex-end;margin-top:14px">
+      <button id="mo2NotesCancelBtn">Cancel</button>
+      <button class="primary" id="mo2NotesOnBtn">Turn on</button>
     </div>
   </div>
 </div>

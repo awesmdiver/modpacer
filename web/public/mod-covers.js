@@ -34,8 +34,11 @@
         cfg.adult = !!(c && c.adult);
     }
     const showing = () => cfg.show;
+    // The Hub entry a row shows the cover and description of: its own, or the one a followed mod takes the place of (row.sameHub).
+    const hubOf = (row) => (row && row.sameHub) || row;
     function pictureWanted(row) {
-        return !!(row && idOk(row.hubId) && row.hasCover && (!row.coverAdult || cfg.adult));
+        const hub = hubOf(row);
+        return !!(hub && idOk(hub.hubId) && hub.hasCover && (!hub.coverAdult || cfg.adult));
     }
     // A mod followed from GitHub has no Hub cover: its picture comes from ModPacer's own /api/github-cover/<tracked id> (the release page, else the README).
     // A mod that has a Hub cover always keeps it. The frame's key is the Hub id, or "gh~<tracked id>" for a GitHub picture.
@@ -44,7 +47,7 @@
     const keyOk = (key) => (String(key || '').startsWith(GH_PREFIX) ? ghIdOk(String(key).slice(GH_PREFIX.length)) : idOk(key));
     const srcOf = (key) => (String(key).startsWith(GH_PREFIX) ? GH_COVER_URL + String(key).slice(GH_PREFIX.length) : COVER_URL + key);
     function coverKey(row) {
-        if (pictureWanted(row)) return row.hubId;
+        if (pictureWanted(row)) return hubOf(row).hubId;
         if (row && row.ghCover && !row.hasCover && ghIdOk(row.id)) return GH_PREFIX + row.id;
         return null;
     }
@@ -149,7 +152,8 @@
 
     // The empty place for a description, under the tagline. Filled in later, when the row is on screen.
     function descSlot(row) {
-        return row && idOk(row.hubId) ? `<div class="desc-slot" data-desc-id="${esc(row.hubId)}"></div>` : '';
+        const hub = hubOf(row);
+        return hub && idOk(hub.hubId) ? `<div class="desc-slot" data-desc-id="${esc(hub.hubId)}"></div>` : '';
     }
     function slotsOf(id) { return root.document ? Array.from(root.document.querySelectorAll('.desc-slot')).filter((e) => e.dataset.descId === id) : []; }
 

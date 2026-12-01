@@ -60,6 +60,10 @@ button:disabled, button.primary:disabled { background:var(--panel); border-color
 .row .right { gap:3px }
 .ver .arrow { color:var(--muted); margin:0 6px }
 .ver .new { color:var(--accent-text) }
+/* A version with its variant: one unbroken line each, so "old -> new" wraps between the two and never moves a column; a long variant ends in an ellipsis. */
+.ver .vside { display:inline-flex; max-width:100%; white-space:nowrap; vertical-align:top; column-gap:1ch }
+.ver .vside > :first-child { flex:none }
+.ver .vnt { color:var(--muted); min-width:0; overflow:hidden; text-overflow:ellipsis }
 .dt { color:var(--muted); font-size:0.72rem; margin-top:3px }
 .right { display:flex; flex-direction:column; align-items:flex-end; gap:8px }
 .icons { display:flex; gap:10px; font-size:0.95rem }
@@ -182,6 +186,9 @@ button:disabled, button.primary:disabled { background:var(--panel); border-color
 @media (max-width:640px) { .row { grid-template-columns:1fr } }
 .overlay { position:fixed; inset:0; background:#000a; display:flex; align-items:center; justify-content:center; z-index:100 }
 .confirm-card { width:420px; max-width:90vw }
+.one-line-path { margin:8px 0 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.one-line-path code { font-family:Consolas,monospace; font-size:0.82rem }
+#mo2NotesTitle code, #mo2NotesTitle + .hint code, #mo2NotesLabel code { font-family:Consolas,monospace }
 /* Pop-ups keep their size (DESIGN.md): a name is one line with an ellipsis, a status area is a fixed number of lines, the full text is the hover / focus tooltip. */
 .one-line { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0 }
 .clamp2, .clamp3 { display:-webkit-box; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; line-height:1.4 }

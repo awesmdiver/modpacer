@@ -44,13 +44,17 @@ ModPacer follows the mods in the Plugin Hub for you. For a mod that isn't there,
 
 The new row appears on the Mods page. Its menu lets you click **Update version** (to type the version you just installed), **Update the link**, **Add another source** (a second place to look for the same mod), pin the source you trust, and **Stop tracking** (ModPacer stops following it without removing your files).
 
+- **The copy you use:** With Vortex, ModPacer follows the copy that is switched on, and updating leaves your other copies alone. If more than one copy is switched on, leave one on, then click **Check now**.
+- **Variants:** A row shows the mod's Vortex variant beside the version, and newer variant builds are offered.
+- **Also on the Plugin Hub:** A followed mod shows once, and your followed row is the one that updates it.
+
 ### GitHub
 
 - GitHub: The row shows the newest release and a **Download** button. A picture comes from the release or the project's front page.
 
 ### A folder on this PC
 
-- **A folder on this PC**: ModPacer only reads the folder. Tell it the format using **How the files are named** (for example `{name} {version}.zip`); it previews the newest file before you save.
+- **A folder on this PC**: ModPacer only reads the folder. Tell it the format using **How the files are named** (for example `{name} {version}.zip`); it previews the newest file before you save. A folder mod updates or installs in one press, and newer numbered builds (like dev9, then dev10) are offered.
 
 ### LoversLab
 
@@ -154,7 +158,21 @@ The file is in the `helper` folder inside your ModPacer folder.
 
 If Vortex is waiting for you to click something (like a pop-up warning), ModPacer will tell you. Just switch to Vortex, answer the pop-up, and ModPacer will keep going.
 
-**For Mod Organizer 2 users:** ModPacer downloads new files straight into your MO2 downloads folder and stops there. You install them in MO2 just like you normally do. In **Settings**, pick your **Mod Organizer 2 folder** (the one with `ModOrganizer.exe`). ModPacer reads it to find your mods and your Skyrim folder, and never changes it.
+**For Mod Organizer 2 users:** ModPacer downloads new files straight into your MO2 downloads folder and stops there. You install them in MO2 just like you normally do. In **Settings**, pick your **Mod Organizer 2 folder** (the one with `ModOrganizer.exe`). ModPacer reads it to find your mods and your Skyrim folder. It never changes your mods or Mod Organizer 2's settings.
+
+Without extra details, MO2 guesses a mod's name from its file name. That guess can come out long and wrong.
+
+To fix this, turn on **Fill in download details for Mod Organizer 2** in **Settings**. ModPacer will ask you to confirm your downloads folder first.
+
+When it is on, ModPacer saves a small `.meta` file beside each download. If a download already has one, ModPacer only adds the details it is missing. Your downloads keep their own file names. When you install from MO2's **Downloads** tab, MO2 reads that file, shows the right mod name, and can offer to replace the mod you already have.
+
+A few limits apply:
+
+- Nexus Mods downloads get a `.meta` file. GitHub and folder downloads get one only if they match one installed mod.
+- Files you download by hand (with a free Nexus account) do not get a `.meta` file.
+- If a mod has its own step-by-step installer, MO2 may still suggest the installer's own name.
+
+Turning the setting off leaves the `.meta` files already saved where they are.
 
 ## How to Change Your Mod Manager in ModPacer
 

@@ -130,8 +130,9 @@ const setupUi = (function () {
     // Every on/off setting Settings has. The label and the group heading are read from the Settings page itself (one source, so
     // the two cannot drift); the hint lines under them stay in Settings only (director, 2026-10-07: the toggles explain themselves here). The order follows Settings; "Check when Vortex starts" is Vortex only and shares its value with the Bridge step.
     const OPTION_TOGGLES = [
-        { id: 'checkOnVortexStartToggle', name: 'checkstart', vortexOnly: true },
+        { id: 'checkOnVortexStartToggle', name: 'checkstart', only: 'vortex' },
         { id: 'autoDownloadToggle', name: 'auto' },
+        { id: 'mo2NotesToggle', name: 'mo2Notes', only: 'mo2' },
         { id: 'deleteOldDownloadToggle', name: 'deleteOld' },
         { id: 'tellNewModPacerToggle', name: 'tellNew' },
         { id: 'showAdultToggle', name: 'adult' },
@@ -140,7 +141,7 @@ const setupUi = (function () {
     const OPTION_KEYS = { deleteOld: 'deleteOldDownloadAfterUpdate', keepLog: 'keepLog', tellNew: 'tellNewModPacer' };
     const optionOn = (name) => (name === 'auto' ? !!S.autoDownload : name === 'checkstart' ? !!S.checkOnStart : !!(S.opt && S.opt[name]));
     function optionToggles() {
-        return OPTION_TOGGLES.filter((t) => !t.vortexOnly || S.manager === 'vortex').map((t, i) => {
+        return OPTION_TOGGLES.filter((t) => !t.only || t.only === S.manager).map((t, i) => {
             const label = $(t.id) && $(t.id).closest('label');
             if (!label) return '';
             const heading = i === 0 && $('optionsField') && $('optionsField').querySelector('.label'); // the group heading from Settings, once, above the first switch
@@ -152,7 +153,11 @@ const setupUi = (function () {
     // The ones that save the moment they are clicked. The adult switch asks Settings' own question first and stays off on No.
     async function toggleOption(name, el) {
         if (name === 'adult') S.opt.adult = await setAdultSetting(!S.opt.adult);
-        else {
+        else if (name === 'mo2Notes') {
+            const turnOn = !S.opt.mo2Notes;
+            paintMo2Notes(await api('GET', '/api/settings')); // so Settings' question names the downloads folder saved right now
+            S.opt.mo2Notes = await setMo2NotesSetting(turnOn);
+        } else {
             S.opt[name] = !S.opt[name];
             await api('POST', '/api/settings', { [OPTION_KEYS[name]]: S.opt[name] });
         }
@@ -306,14 +311,20 @@ const setupUi = (function () {
             await loadFolders(my);
         } else if (k === 'options') {
             S.keyState = null; // a status from an earlier visit no longer describes the (empty) box
+            const cfg = await api('GET', '/api/settings'); // read on every visit: another downloads folder turns the download details switch off
+            if (my !== S.token) return;
+            paintMo2Notes(cfg); // Settings' own switch, and the folder its question names
+            const notesChanged = !!(S.opt && S.opt.mo2Notes) !== !!cfg.mo2DownloadNotes;
             if (!S.optionsLoaded) {
-                const cfg = await api('GET', '/api/settings');
-                if (my !== S.token) return;
                 S.autoDownload = !!cfg.autoDownload;
                 S.checkOnStart = !!cfg.checkOnVortexStart;
                 S.opt = { deleteOld: !!cfg.deleteOldDownloadAfterUpdate, adult: !!cfg.showAdultNotInstalled, keepLog: cfg.keepLog !== false, tellNew: cfg.tellNewModPacer !== false };
                 S.keyLast4 = cfg.nexusApiKeyLast4 || null;
                 S.optionsLoaded = true;
+                S.opt.mo2Notes = !!cfg.mo2DownloadNotes;
+                render();
+            } else if (notesChanged) {
+                S.opt.mo2Notes = !!cfg.mo2DownloadNotes;
                 render();
             }
         } else if (k === 'helper') {

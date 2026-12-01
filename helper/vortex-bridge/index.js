@@ -216,6 +216,7 @@
  * table (ModPacer is its only entry). An old copy still installed beside this one is detected at start-up
  * (its folder, or the port already in use) and shown as one notification. The port number and the HTTP
  * endpoint paths (including POST /plugin-updater/notify) are unchanged: other programs call them.
+ * (v0.32.0 changed the port rule: a busy port alone no longer means an old copy. See startServer.)
  *
  * SCOPE ADDENDUM (v0.25.0, 2026-10-05) -- POST /downloads/remove works again: removeDownloadAndFile
  * emits Vortex's own `remove-download` event (the Downloads page's Remove button) instead of the
@@ -240,6 +241,11 @@ const DEFAULT_GAME_ID = 'skyrimse';
 // extension's own Extensions page, so reporting it here guarantees /health never drifts from what
 // Vortex already shows the user is actually installed.
 const VERSION = require('./info.json').version;
+// Sent by /health (0.32.0) so a second copy of this extension can recognise itself on the port.
+const EXTENSION_ID = 'vortex-bridge';
+// The first version under the Vortex Bridge name. /health answers without an `id` that report an
+// older version (or none) come from the old "Vortex Collection Helper".
+const FIRST_BRIDGE_VERSION = '0.24.0';
 
 // Vortex's own activeGameId selector (extensions/profile_management/selectors.ts): the gameId of the
 // profile named by state.settings.profiles.activeProfileId. undefined when nothing is open yet.
@@ -305,6 +311,16 @@ const OLD_EXTENSION_NAME = 'Vortex Collection Helper';
 const OLD_COPY_MESSAGE = `The old "${OLD_EXTENSION_NAME}" extension is still installed. Remove it in Vortex > Extensions: Vortex Bridge replaces it.`;
 
 let server = null;
+let signalTimer = null;
+let retryTimer = null;
+
+// Shared by every load of this extension inside one JavaScript context. When Vortex loads the
+// extension a second time, the new copy finds the first one's server here and takes the port over.
+const SHARED = globalThis[Symbol.for('vortex-bridge.shared')]
+    || (globalThis[Symbol.for('vortex-bridge.shared')] = { stop: null, noticeShown: false });
+const PORT_RETRY_MS = Number(process.env.VB_TEST_RETRY_MS) || 5000;
+const PROBE_TIMEOUT_MS = Number(process.env.VB_TEST_PROBE_TIMEOUT_MS) || 4000; // /health answers on Vortex's own busy thread
+const PORT_BUSY_MESSAGE = `Another program is using the port ${PORT} the Vortex Bridge needs. Close it or restart Vortex.`;
 
 function log(level, message, data) {
     try {
@@ -1497,15 +1513,71 @@ function oldCopyFolderExists() {
     }
 }
 
-function notifyOldCopyInstalled(api, reason) {
-    if (oldCopyNoticeShown) return;
-    oldCopyNoticeShown = true;
-    log('warn', `[vortex-bridge] the old "${OLD_EXTENSION_NAME}" extension is still installed (${reason})`);
+function showStartNotice(api, id, message, logLine) {
+    if (SHARED.noticeShown) return;
+    SHARED.noticeShown = true;
+    log('warn', `[vortex-bridge] ${logLine}`);
     try {
-        api.sendNotification({ id: 'vortex-bridge-old-copy', type: 'warning', title: 'Vortex Bridge', message: OLD_COPY_MESSAGE });
+        api.sendNotification({ id, type: 'warning', title: 'Vortex Bridge', message });
     } catch (err) {
-        log('warn', '[vortex-bridge] could not show the old-copy notification', err.message);
+        log('warn', '[vortex-bridge] could not show the start-up notification', err.message);
     }
+}
+
+function notifyOldCopyInstalled(api, reason) {
+    showStartNotice(api, 'vortex-bridge-old-copy', OLD_COPY_MESSAGE,
+        `the old "${OLD_EXTENSION_NAME}" extension is still installed (${reason})`);
+}
+
+function notifyPortBusy(api) {
+    showStartNotice(api, 'vortex-bridge-port-busy', PORT_BUSY_MESSAGE,
+        `port ${PORT} is held by something that is not the Vortex Bridge`);
+}
+
+// Who a /health answer comes from: 'bridge' (any version), 'old-helper', or 'other' (including no
+// usable answer). Bridges before 0.32.0 send no `id`, so those are told apart by version.
+function classifyPortHolder(health) {
+    if (!health || typeof health !== 'object') return 'other';
+    if (health.id !== undefined) return health.id === EXTENSION_ID ? 'bridge' : 'other';
+    if (health.ok !== true || typeof health.gameId !== 'string') return 'other';
+    if (health.version === undefined) return 'old-helper'; // before 0.11.1 /health had no version
+    const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(String(health.version));
+    if (!parts) return 'other';
+    const first = FIRST_BRIDGE_VERSION.split('.').map(Number);
+    for (let i = 0; i < 3; i++) {
+        const n = Number(parts[i + 1]);
+        if (n !== first[i]) return n > first[i] ? 'bridge' : 'old-helper';
+    }
+    return 'bridge';
+}
+
+// GET /health from whoever holds the port. Resolves the parsed answer, or null; never rejects.
+function askPortHolder() {
+    return new Promise((resolve) => {
+        let done = false;
+        let deadline = null;
+        const finish = (value) => {
+            if (done) return;
+            done = true;
+            clearTimeout(deadline);
+            resolve(value);
+        };
+        const req = http.get({ host: '127.0.0.1', port: PORT, path: '/health', agent: false }, (res) => {
+            let raw = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+                raw += chunk;
+                if (raw.length > 4096) { finish(null); req.destroy(); }
+            });
+            res.on('end', () => {
+                try { finish(res.statusCode === 200 ? JSON.parse(raw) : null); }
+                catch { finish(null); }
+            });
+            res.on('error', () => finish(null));
+        });
+        req.on('error', () => finish(null));
+        deadline = setTimeout(() => { finish(null); req.destroy(); }, PROBE_TIMEOUT_MS);
+    });
 }
 
 // --- Notifications (v0.20.0) ------------------------------------------------------------------
@@ -1668,11 +1740,30 @@ function readJsonBody(req) {
 // runs for the lifetime of the whole Vortex process), but a test suite needs to release port 59595
 // between test files so it isn't left bound after the process exits.
 function stopServer() {
-    if (server) { server.close(); server = null; }
+    clearTimeout(retryTimer);
+    clearInterval(signalTimer);
+    retryTimer = null;
+    signalTimer = null;
+    if (server) {
+        const closing = server;
+        server = null;
+        closing.close();
+        if (typeof closing.closeAllConnections === 'function') closing.closeAllConnections();
+    }
+    if (SHARED.stop === stopServer) SHARED.stop = null;
 }
 
 function startServer(api) {
     if (server) return; // already running (e.g. extension re-init) -- don't double-bind
+
+    // An earlier load of this extension in the same context: close its server and take over, so
+    // there is only ever one, and it answers with this load's code and this load's api.
+    if (SHARED.stop) {
+        log('info', '[vortex-bridge] loaded again; taking over from the earlier server');
+        try { SHARED.stop(); }
+        catch (err) { log('warn', '[vortex-bridge] could not stop the earlier server', err.message); }
+    }
+    SHARED.stop = stopServer;
 
     server = http.createServer((req, res) => {
         // Localhost-only by construction (bound to 127.0.0.1 below, never 0.0.0.0), and locked against
@@ -1688,7 +1779,7 @@ function startServer(api) {
 
         if (req.method === 'GET' && req.url === '/health') {
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, gameId: activeGameId(api), version: VERSION }));
+            res.end(JSON.stringify({ ok: true, gameId: activeGameId(api), version: VERSION, id: EXTENSION_ID }));
             return;
         }
 
@@ -2419,19 +2510,49 @@ function startServer(api) {
         res.end(JSON.stringify({ error: 'Unknown route. Try GET /health, GET /rules/:modId, GET /mods, GET /downloads, GET /paths, GET /profiles, GET /plugins/:pluginName, POST /plugins/:pluginName/set-enabled, GET /health-check/settings, POST /health-check/settings, POST /rules/apply, POST /rules/apply-batch, POST /mods/set-attributes, POST /mods/set-archive-id, POST /mods/deploy, POST /mods/deploy-all, GET /mods/deploy-all/progress, GET /notifications, POST /mods/set-enabled,POST /mods/set-enabled-batch, POST /mods/remove, POST /mods/remove-record-only, POST /mods/create, POST /mods/create-batch, POST /downloads/register-local, POST /downloads/set-installed, POST /downloads/remove-record-only, POST /downloads/remove, POST /notify, or POST /plugin-updater/notify' }));
     });
 
-    server.on('error', (err) => {
-        if (err && err.code === 'EADDRINUSE') notifyOldCopyInstalled(api, `port ${PORT} is already in use`);
-        log('error', `[vortex-bridge] server error (port ${PORT} may already be in use)`, err.message);
-    });
+    const thisServer = server;
+    let waitingForBridge = false;
+    const listen = () => thisServer.listen(PORT, '127.0.0.1');
 
-    server.listen(PORT, '127.0.0.1', () => {
+    thisServer.on('listening', () => {
         log('info', `[vortex-bridge] listening on http://127.0.0.1:${PORT}`);
     });
+
+    // Another Bridge on the port is no problem, so it gets no notice. This copy keeps trying quietly
+    // and takes the port once that one lets go (for example a Vortex that is still closing).
+    const retryLater = () => {
+        retryTimer = setTimeout(listen, PORT_RETRY_MS);
+    };
+
+    thisServer.on('error', (err) => {
+        if (!err || err.code !== 'EADDRINUSE') {
+            log('error', `[vortex-bridge] server error (port ${PORT})`, err && err.message);
+            return;
+        }
+        if (waitingForBridge) { retryLater(); return; }
+        askPortHolder().then((health) => {
+            if (server !== thisServer) return; // stopped or replaced while we were asking
+            const holder = classifyPortHolder(health);
+            if (holder === 'bridge') {
+                waitingForBridge = true;
+                log('info', `[vortex-bridge] port ${PORT} is already served by a Vortex Bridge (${health.version}); waiting for it`);
+                retryLater();
+            } else if (holder === 'old-helper') {
+                notifyOldCopyInstalled(api, `it is answering on port ${PORT}`);
+            } else if (oldCopyFolderExists()) {
+                notifyOldCopyInstalled(api, `its folder is in the plugins folder and port ${PORT} is in use`);
+            } else {
+                notifyPortBusy(api);
+            }
+        });
+    });
+
+    listen();
 
     // Runs independent of whether GET /mods/deploy-all/progress is being polled -- see
     // checkSessionSignalTransition's own header comment for why this needs its own timer rather than
     // only piggybacking on that one endpoint.
-    setInterval(() => checkSessionSignalTransition(api), 1000);
+    signalTimer = setInterval(() => checkSessionSignalTransition(api), 1000);
 }
 
 function main(context) {
@@ -2470,7 +2591,8 @@ main.__testables = {
     checkModPacerExePath, MODPACER_SETTINGS_DESCRIPTION, MODPACER_NOT_A_PROGRAM_WARNING,
     startServer, stopServer, PORT, checkRequestGuard, activeGameId, skyrimGameId, SKYRIM_GAMES,
     COMPANIONS, OLD_COPY_MESSAGE, OLD_EXTENSION_ID, notifyOldCopyInstalled, oldCopyFolderExists,
-    resetOldCopyNotice: () => { oldCopyNoticeShown = false; },
+    resetOldCopyNotice: () => { SHARED.noticeShown = false; },
+    PORT_BUSY_MESSAGE, classifyPortHolder, EXTENSION_ID,
     getHealthCheckSettings, setHealthCheckSettings, setModArchiveIdAction,
     _resolveInstallPath, _resolveDownloadPath, _formatPathTemplate, removeDownloadAndFile,
 };

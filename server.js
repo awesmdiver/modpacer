@@ -186,10 +186,7 @@ function buildApp() {
                     }
                 })(),
             ]).catch(() => {});
-            let done = false;
-            background.then(() => { done = true; });
             await Promise.race([background, new Promise((r) => setTimeout(r, 1000))]);
-            if (!done) engine.markPreviewsPending();
         }
         const st = engine.getState();
         // A check the updater itself is running, or the headless one Vortex started (another process: seen through its note).
@@ -667,6 +664,19 @@ function buildApp() {
         const toSave = { ...checked.patch };
         if ('vortexStagingFolder' in toSave) toSave.stagingFolderFromVortex = false; // the person's own folder from now on
         if (modManager.isMo2(appConfig.loadConfig())) Object.assign(toSave, mo2Instance.derivePatch(appConfig.loadConfig(), toSave));
+        // "Fill in download details for Mod Organizer 2": turning it on is the person's yes to notes in THIS downloads folder (the page's confirm names it), saved
+        // here. Another downloads folder turns it off, so the page asks again. Mod Organizer 2 only.
+        {
+            const before = appConfig.loadConfig();
+            const folder = 'downloadFolder' in toSave ? toSave.downloadFolder : before.downloadFolder;
+            if (toSave.mo2DownloadNotes === true && !(modManager.isMo2(before) && folder)) toSave.mo2DownloadNotes = false;
+            if (toSave.mo2DownloadNotes === true) toSave.mo2DownloadNotesFolder = folder;
+            else if (toSave.mo2DownloadNotes === false) toSave.mo2DownloadNotesFolder = null;
+            else if ('downloadFolder' in toSave && before.mo2DownloadNotes && path.resolve(String(folder || '.')).toLowerCase() !== path.resolve(String(before.mo2DownloadNotesFolder || '.')).toLowerCase()) {
+                toSave.mo2DownloadNotes = false;
+                toSave.mo2DownloadNotesFolder = null;
+            }
+        }
         // The switch's own two lines: "turned off" is written BEFORE it stops (so a later report shows why the log is quiet), "turned on" after it starts.
         const wasKeeping = appConfig.loadConfig().keepLog !== false;
         if ('keepLog' in toSave && wasKeeping && toSave.keepLog === false) logArea('settings', 'logging turned off');
@@ -866,6 +876,7 @@ function updateRowsToReport(rows) {
 function updateNotificationMessage(items) {
     const n = items.length;
     const what = `${n} update${n === 1 ? '' : 's'}`;
+    if (items.some((r) => r.urlKind === 'folder')) return `${what} available`; // a folder mod is never "downloaded"
     if (items.every((r) => r.status === 'downloaded')) return `${what} downloaded`;
     if (items.every((r) => r.status !== 'update_available')) return `${what} downloading`;
     return `${what} available`;

@@ -1,6 +1,6 @@
 {
   "name": "modpacer",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "license": "GPL-3.0-only",
   "description": "Easily install new mods and keep them on pace with updates.",
@@ -15,7 +15,7 @@
     "express": "^5.2.1",
     "fast-xml-parser": "^5.10.1",
     "jpeg-js": "0.4.4",
-    "minimatch": "^11.0.4",
+    "minimatch": "^11.0.10",
     "pngjs": "7.0.0",
     "semver": "^7.8.5"
   },

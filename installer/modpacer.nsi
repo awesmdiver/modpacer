@@ -31,6 +31,8 @@
 ; prefix is accepted) turns the shortcuts and the Start-with-Windows value on, but in a scratch place: shortcuts under
 ; <scratch>\StartMenu and <scratch>\Desktop, registry values under that key. The uninstaller takes the same switches, plus /DELETESETTINGS to answer
 ; the question with Yes. See tests/test-installer.js. (The Apps entry and the clickable pages cannot be tried that way.)
+; A BROKEN TEST SWITCH NEVER BECOMES A REAL RUN: test-switch-guard.nsh quits with exit code 3 first (tests/test-installer-guard.js proves it).
+; By hand, run a scratch install or uninstall ONLY with release\scratch-installer.ps1.
 
 Unicode true
 
@@ -84,6 +86,8 @@ Var ChkStartMenu
 Var ChkDesktop
 Var ChkAutostart
 
+!include "${__FILEDIR__}\test-switch-guard.nsh"
+
 ; ---- the words (the design side sends these through a Gemini pass afterwards) ----
 !define MUI_WELCOMEPAGE_TITLE "${MP_NAME} ${MP_VERSION}"
 !define MUI_WELCOMEPAGE_TEXT "Welcome to ModPacer. It keeps your mods up to date and installs new ones, with Vortex or Mod Organizer 2."
@@ -127,9 +131,6 @@ Page custom OptionsPageCreate OptionsPageLeave
 
 ; Where the three things live: the real places, or (a test, /TESTREG) scratch ones. Same code for the installer and the uninstaller.
 !macro SetEntryPlaces
-    ${GetParameters} $R0
-    ${GetOptions} $R0 "/TESTROOT=" $TESTROOT
-    ClearErrors
     StrCpy $SmDir "$SMPROGRAMS\${MP_NAME}"
     StrCpy $DeskDir "$DESKTOP"
     StrCpy $RunKey "${MP_RUNKEY}"
@@ -138,21 +139,17 @@ Page custom OptionsPageCreate OptionsPageLeave
     ${If} $TESTROOT != ""
         StrCpy $PtrDir "$TESTROOT\AppData\ModPacer" ; a test never reaches the real %APPDATA%
         StrCpy $Entries 0
-        ${GetOptions} $R0 "/TESTREG=" $TESTREG
-        ${IfNot} ${Errors}
-            StrCpy $0 $TESTREG 21
-            ${If} $0 == "Software\ModPacerTest"
-                StrCpy $Entries 1
-                StrCpy $SmDir "$TESTROOT\StartMenu\${MP_NAME}"
-                StrCpy $DeskDir "$TESTROOT\Desktop"
-                StrCpy $RunKey "$TESTREG\Run"
-            ${EndIf}
+        ${If} $TESTREG != "" ; the guard has already checked its prefix
+            StrCpy $Entries 1
+            StrCpy $SmDir "$TESTROOT\StartMenu\${MP_NAME}"
+            StrCpy $DeskDir "$TESTROOT\Desktop"
+            StrCpy $RunKey "$TESTREG\Run"
         ${EndIf}
-        ClearErrors
     ${EndIf}
 !macroend
 
 Function .onInit
+    Call ReadTestSwitches ; first, before anything is read or written: a broken test switch quits here
     !insertmacro SetEntryPlaces
     ${If} $TESTROOT != ""
         StrCpy $INSTDIR "$TESTROOT\install"
@@ -191,6 +188,10 @@ Function PrefillOptions
 FunctionEnd
 
 Function un.onInit
+    Call un.ReadTestSwitches ; first, as in .onInit
+    ${If} $TESTROOT != ""
+        Call un.TgCheckUninstallFolder
+    ${EndIf}
     !insertmacro SetEntryPlaces
 FunctionEnd
 

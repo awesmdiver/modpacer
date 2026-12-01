@@ -6,8 +6,10 @@
     // null when the row is neither queued nor downloading. Otherwise { label, bar }: `bar` is a 0-100
     // number only when real bytes are arriving AND the real size is known -- never an empty bar.
     function inProgressView(row) {
-        if (row.status === 'queued') return { label: 'Waiting to download…', bar: null };
+        const folder = row.urlKind === 'folder' && !row.isApplication; // its build is copied from this PC, never downloaded
+        if (row.status === 'queued') return { label: folder ? 'Copying…' : 'Waiting to download…', bar: null };
         if (row.status === 'downloading') {
+            if (folder) return { label: 'Copying…', bar: null };
             const pct = row.downloadProgress && row.downloadProgress.percent != null ? row.downloadProgress.percent : null;
             return { label: pct != null ? `Downloading… ${pct}%` : 'Downloading…', bar: pct };
         }

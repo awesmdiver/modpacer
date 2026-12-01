@@ -19,6 +19,8 @@ ModPacer does that for you. Open it, see at a glance what is out of date and wha
 
 Press **+** to add a mod ModPacer would not know about otherwise: a GitHub project's releases page, a file page on LoversLab, or a folder on your PC. ModPacer tells you when something newer shows up, and for GitHub it can download it. One mod can have more than one source, and you can pin the one you trust.
 
+A mod from a folder updates or installs in one press, and newer numbered builds (like dev9, then dev10) are offered. With Vortex, ModPacer follows the copy you have switched on and leaves your other copies alone. A followed mod that is also on the Plugin Hub shows once.
+
 LoversLab pages sit behind your sign-in, so a small helper in your browser (Edge or Chrome, loaded by hand) reads only the pages you add. It talks to ModPacer on your PC and nowhere else. **Settings** walks you through setting it up.
 
 This is new, so it is marked **beta**. If something looks wrong, please say so on the [Issues page](https://github.com/awesmdiver/modpacer/issues).
@@ -31,7 +33,7 @@ This is new, so it is marked **beta**. If something looks wrong, please say so o
 
 ## 🚀 Getting started
 
-1. **Run `ModPacer-Setup-2.0.0.exe`.** It installs just for you (no administrator needed) and tells you what to expect as it goes. *(Prefer no installer? The portable zip works too: unzip it anywhere you like.)*
+1. **Run `ModPacer-Setup-2.0.1.exe`.** It installs just for you (no administrator needed) and tells you what to expect as it goes. *(Prefer no installer? The portable zip works too: unzip it anywhere you like.)*
 2. **ModPacer opens in your browser** when the installer finishes. If it doesn't, double-click its small icon in your system tray down by your clock (or right-click it and choose **Open ModPacer**). You'll also find ModPacer in your Start Menu. *(With the portable zip, double-click `ModPacer.exe`, or run `start.bat`.)*
 3. **Follow the guided setup.** A pop-up goes step-by-step to help you pick your mod manager and finds your Skyrim folder. If you choose Vortex, it points you to the Vortex Bridge that comes in the package and shows you how to add it to Vortex (drop its zip onto Vortex's Extensions page).
 4. **Let it check.** Once setup is done, ModPacer looks for new versions right away.

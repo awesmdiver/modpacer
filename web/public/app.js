@@ -161,6 +161,7 @@ document.addEventListener('click', (e) => {
 
 // --- Plugins tab ---
 let pollTimer = null;
+let pollEvery = 0; // the timer's interval in ms; 0 = no timer
 let autoCheckPending = true; // the page was just opened: a check starts by itself, so never show the empty "Not checked yet" card first
 let vortexStartingByPlayer = false; // true while the Start Vortex popup is waiting (see startVortexUi)
 let lastRenderedState = null;
@@ -269,10 +270,14 @@ function linkOutOfDateWords(row) {
         hover: `Open the mod page to download version ${n} manually.`,
     };
 }
+// A mod followed from a folder on this PC: its build is already here, so no word on its row says "download", and one press copies it and goes on to the update.
+function isFolderMod(row) { return row.urlKind === 'folder' && !row.isApplication; }
+// A folder mod with a build to install: Update (or Update all) copies it first.
+function folderReady(r) { return isFolderMod(r) && r.status === 'update_available' && !r.notInstalled && !r.noDownload && !r.isProgram && currentManager !== 'mo2'; }
 // The green ⬇ -- shows only once the archive is genuinely on disk (status downloaded), never for
 // "downloading" or "updated". This is what replaces the old "Downloaded" status's own meaning.
 function downloadedIcon(row) {
-    if (row.status !== 'downloaded') return '';
+    if (row.status !== 'downloaded' || isFolderMod(row)) return ''; // a folder mod has nothing to download
     return `<span class="done" title="Downloaded" aria-label="Downloaded" role="img">&#11015;</span>`;
 }
 // The small "sliders" icon on a FOMOD mod's row: Update opens the options screen first. Same rule as the row's button.
@@ -335,9 +340,11 @@ const capitalWord = (t) => String(t).charAt(0).toUpperCase() + String(t).slice(1
 function trackedMeta(row) {
     const t = row.tracked;
     if (!t) return null;
-    if (!t.follow) return 'from ' + escapeHtml(t.from);
+    // a newer version only the Plugin Hub lists (its own row is not shown beside this one)
+    const hub = row.sameHub && row.sameHub.newer ? [`Plugin Hub has ${escapeHtml(row.sameHub.newer)}`] : [];
+    if (!t.follow) return ['from ' + escapeHtml(t.from)].concat(hub).join(' &middot; ');
     const others = (t.others || []).map((o) => `${escapeHtml(capitalWord(o.label))} has ${escapeHtml(o.version)}`);
-    return [escapeHtml(t.follow)].concat(others).join(' &middot; ');
+    return [escapeHtml(t.follow)].concat(others, hub).join(' &middot; ');
 }
 // An application (a program that is only tracked): calm, never the mod Download behaviour. A new version: Download (asks where to save) when the release carries an installer or
 // an archive that works here, else Open release page; and "I've updated it". A followed folder: Open folder.
@@ -368,6 +375,10 @@ function trackedHeldAction(row) {
     const checked = t.state === 'confirm' && !open ? `<button class="btn-muted" data-action="tracked-checked" data-id="${id}">Accept this version</button>` : '';
     return statHtml('warn', escapeHtml(t.word || '')) + open + checked;
 }
+// "Check now" is bold in the two approved lines that tell a person to click it (the text is escaped first).
+function boldCheckNow(html) {
+    return html.replace(/(Leave one on, then click |Copying stopped twice\. Click )Check now/, '$1<b>Check now</b>');
+}
 function trackedLine(row) {
     const t = row.tracked;
     if (!t) return '';
@@ -376,7 +387,7 @@ function trackedLine(row) {
     if (t.temp) lines.push(t.temp);
     for (const n of (t.notes || [])) lines.push(n); // a place that was left out, and why
     const dates = t.also && t.also.dates && t.also.dates.length ? `<div class="muted">${escapeHtml(t.also.dates.slice(0, 3).join(' \u00b7 '))}</div>` : ''; // a LoversLab page's own dates: extra text, never what decides an update
-    return lines.map((l) => `<div class="req-warn">&#9888;&#65039; ${escapeHtml(l)}</div>`).join('') + dates;
+    return lines.map((l) => `<div class="req-warn">&#9888;&#65039; ${boldCheckNow(escapeHtml(l))}</div>`).join('') + dates;
 }
 function rowMoreButton(row) {
     if (!row.inExcluded && (row.unverifiedExcluded || row.dummyMaster)) return ''; // a row in the Excluded section has its own menu (Include again); a skipped row's menu holds Stop skipping
@@ -491,7 +502,35 @@ function hasChosenFile(r) {
     return !!(chosen && r.status === 'needs_you' && r.releaseChoice && !r.isProgram && (r.releaseChoice.files || []).some((f) => f.name === chosen));
 }
 function updatableRows(rows) {
-    return (rows || []).filter((r) => (r.status === 'downloaded' && r.updatePreview && !r.oldCopyLeft) || hasChosenFile(r));
+    return (rows || []).filter((r) => (r.status === 'downloaded' && r.updatePreview && !r.oldCopyLeft) || hasChosenFile(r) || folderReady(r));
+}
+
+// A downloaded row with no button: the one line saying why, or that the answer is still coming. Never nothing.
+function noUpdateLine(row) {
+    const text = rowState.waitingLine(row.updateUnavailableReason || 'Waiting for Vortex…', vortexStartingByPlayer);
+    return `<div class="muted" style="font-size:0.75rem;text-align:right">${escapeHtml(text)}</div>`;
+}
+// Downloaded rows still without their answer (any section, not-installed ones too).
+function rowsAwaitingAnswer(rows) {
+    return rows.filter((r) => r.status === 'downloaded' && !r.updatePreview && !r.oldCopyLeft && !r.isApplication && (r.previewWaiting || !r.updateUnavailableReason));
+}
+// How often the page asks for the state by itself: every second while something is moving (or a row is waiting for Vortex), every few seconds while all that is
+// left is a row Vortex could not be asked about (closed, or not answering), 0 when there is nothing to wait for.
+const POLL_BUSY_MS = 1000;
+const POLL_UNANSWERED_MS = 5000;
+function pollEveryMs(busy, rows) {
+    if (busy) return POLL_BUSY_MS;
+    const waiting = rowsAwaitingAnswer(rows);
+    if (waiting.length === 0) return 0;
+    return waiting.some((r) => /^Waiting for Vortex/.test(r.updateUnavailableReason || 'Waiting for Vortex')) ? POLL_BUSY_MS : POLL_UNANSWERED_MS;
+}
+
+// A version with the mod's variant beside it in muted text ("1.11.0 dev7"). Free text, so escaped; a long one is cut with an ellipsis, in full on hover.
+// With no variant it is the version alone, exactly as it always was.
+function verWith(version, variant, extra = '') {
+    const text = escapeHtml(version);
+    if (!variant) return extra ? `<span class="${extra}">${text}</span>` : text;
+    return `<span class="vside${extra ? ` ${extra}` : ''}"><span>${text}</span><span class="vnt" title="${escapeHtml(variant)}">${escapeHtml(variant)}</span></span>`;
 }
 
 function renderRow(row) {
@@ -511,16 +550,20 @@ function renderRow(row) {
     // Once an update is done the row shows only the version it is on now, not old -> new (director, 2026-11-04).
     // The version it will really install (GitHub ahead of the Hub, bare link) and the one that really went in (row.installedNowVersion) win over the Hub's text.
     const toVer = row.willInstallVersion || row.latestVersion;
+    const toVariant = row.willInstallVersion ? null : row.latestVariant;
+    const toHtml = () => verWith(toVer, toVariant, 'new');
+    // a newer build of the same version: the two numbers match and only the variant tells them apart
+    const newBuild = !!toVariant && toVariant !== row.installedVariant && ['update_available', 'queued', 'downloading', 'downloaded', 'needs_you'].includes(row.status);
     const verDone = (row.status === 'updated' || row.status === 'deployed') && (row.installedNowVersion || row.latestVersion);
     const verHtml = verDone
-        ? escapeHtml(row.installedNowVersion || row.latestVersion)
+        ? verWith(row.installedNowVersion || row.latestVersion, row.latestVariant)
         : row.installedVersionUnknown && row.vortexWaiting
-        ? (toVer ? `&hellip;<span class="arrow">&rarr;</span><span class="new">${escapeHtml(toVer)}</span>` : '&hellip;')
+        ? (toVer ? `&hellip;<span class="arrow">&rarr;</span>${toHtml()}` : '&hellip;')
         : row.installedVersionUnknown
-        ? (toVer ? `?<span class="arrow">&rarr;</span><span class="new">${escapeHtml(toVer)}</span>` : '?')
-        : row.latestVersion && row.installedVersion && row.latestVersion !== row.installedVersion && row.status !== 'up_to_date' && row.status !== 'unknown_version'   // an up-to-date row never shows an arrow: a mod newer than the Hub's (0.11.1 against the Hub's 0.11.0) is not a downgrade
-            ? `${escapeHtml(row.installedVersion)}<span class="arrow">&rarr;</span><span class="new">${escapeHtml(toVer)}</span>`
-            : escapeHtml(row.installedVersion || row.latestVersion || '?');
+        ? (toVer ? `?<span class="arrow">&rarr;</span>${toHtml()}` : '?')
+        : row.latestVersion && row.installedVersion && (row.latestVersion !== row.installedVersion || newBuild) && row.status !== 'up_to_date' && row.status !== 'unknown_version'   // an up-to-date row never shows an arrow: a mod newer than the Hub's (0.11.1 against the Hub's 0.11.0) is not a downgrade
+            ? `${verWith(row.installedVersion, row.installedVariant)}<span class="arrow">&rarr;</span>${toHtml()}`
+            : row.installedVersion ? verWith(row.installedVersion, row.installedVariant) : verWith(row.latestVersion || '?', row.latestVariant);
     const dateText = formatReleaseDate(row.releaseDate);
     const dateHtml = dateText ? `<div class="dt">${escapeHtml(dateText)}</div>` : '';
     // Vortex's own version wins over the plugin's inner manifest.json (queue:
@@ -572,9 +615,8 @@ function renderRow(row) {
             action = `<button class="primary" data-action="open-wizard" data-id="${escapeHtml(row.id)}"${batchRunning ? ' disabled' : ''}>${updateLabel(row)}</button>${notInVortexNote(row)}`;
         } else if (row.updatePreview) {
             action = `<button class="primary" data-action="update" data-id="${escapeHtml(row.id)}"${batchRunning ? ' disabled' : ''}>${updateLabel(row)}</button>${notInVortexNote(row)}`;
-        } else if (row.updateUnavailableReason) {
-            const text = rowState.waitingLine(row.updateUnavailableReason, vortexStartingByPlayer);
-            action = `<div class="muted" style="font-size:0.75rem;text-align:right">${escapeHtml(text)}</div>`;
+        } else {
+            action = noUpdateLine(row);
         }
     } else if ((row.status === 'updated' || row.status === 'deployed') && row.carryOver) {
         // Installed, but something didn't carry over: never a clean tick over a partial result. "Try again" redoes just that part.
@@ -587,11 +629,18 @@ function renderRow(row) {
     } else if (row.status === 'deployed') {
         action = statHtml('ok', 'Deployed') + pluginsNoteHtml(row);
     } else if (row.status === 'updated') {
-        action = statHtml('ok', row.installedNew ? 'Installed' : 'Updated') + pluginsNoteHtml(row);
+        const leftOff = !!row.vortexUpdateResult && row.vortexUpdateResult.wasEnabled === false;
+        action = statHtml(leftOff ? 'off' : 'ok', row.installedNew ? 'Installed' : 'Updated') + (leftOff ? '<div class="muted" style="font-size:0.75rem;text-align:right">Disabled in Vortex</div>' : pluginsNoteHtml(row));
     } else if (row.status === 'update_available') {
-        action = downloadFolderMissing
-            ? `<button class="primary" disabled title="Pick a download folder in Settings first">Download</button>`
-            : `<button class="primary" data-action="download" data-id="${escapeHtml(row.id)}">Download</button>`;
+        // A folder mod: "Update" does both steps in one press. With Mod Organizer 2 ModPacer only copies the build to the downloads folder: "Get".
+        const mo2 = currentManager === 'mo2';
+        const label = !isFolderMod(row) ? 'Download' : mo2 ? 'Get' : 'Update';
+        const press = isFolderMod(row) && !mo2 ? 'folder-update' : 'download';
+        action = copyingIds.has(row.id) ? `${statHtml('info', 'Copying\u2026')}<div class="bar busy"><i></i></div>`
+            : updateWorkHtml(row) ? updateWorkHtml(row) // its turn in Update all
+            : downloadFolderMissing
+                ? `<button class="primary" disabled title="Pick a download folder in Settings first">${label}</button>`
+                : `<button class="primary" data-action="${press}" data-id="${escapeHtml(row.id)}"${batchRunning && isFolderMod(row) ? ' disabled' : ''}>${label}</button>`;
         if (row.vortexWaiting) action += `<div class="muted" style="font-size:0.75rem;text-align:right">Waiting for Vortex…</div>`;
         else if (row.notInVortex) action += notInVortexNote(row);
     } else if (row.status === 'needs_you' && row.releaseChoice && !row.isProgram) {
@@ -646,7 +695,7 @@ function renderRow(row) {
 
     // A row never shows "Updating..." and a failure sentence together: the old line goes the moment a try starts, and a new one appears only if it ends badly.
     if (row.error && !updateWorkHtml(row)) {
-        changesHtml += `<div class="changes" style="color:var(${row.errorWarn ? '--status-warning' : '--status-error'})"${row.errorDetail ? ` title="${escapeHtml(row.errorDetail)}"` : ''}>${escapeHtml(row.error)}</div>`;
+        changesHtml += `<div class="changes" style="color:var(${row.errorWarn ? '--status-warning' : '--status-error'})"${row.errorDetail ? ` title="${escapeHtml(row.errorDetail)}"` : ''}>${boldCheckNow(escapeHtml(row.error))}</div>`;
     }
     // "What's new" stays visible once downloaded too, not just while still pending (director,
     // 2026-09-30: "the release notes he saw earlier are gone") -- it's still the same real
@@ -834,7 +883,7 @@ function legendHtml(groupRows) {
     if (groupRows.some(showsFomodIcon)) legendBits.push(`<span><span class="fomod">${FOMOD_SVG}</span> FOMOD options</span>`);
     if (groupRows.some((r) => !!r.externalUrl)) legendBits.push(`<span><span style="color:var(--accent-text)">&#8599;</span> Mod page</span>`);
     if (groupRows.some((r) => !!r.hubUrl)) legendBits.push(`<span><span class="hub-ico">${HUB_SVG}</span> Plugins page</span>`);
-    if (groupRows.some((r) => r.status === 'downloaded')) legendBits.push(`<span><span style="color:var(--status-success)">&#11015;</span> Downloaded</span>`);
+    if (groupRows.some((r) => r.status === 'downloaded' && !isFolderMod(r))) legendBits.push(`<span><span style="color:var(--status-success)">&#11015;</span> Downloaded</span>`);
     return legendBits.length > 0 ? `<span class="legend">${legendBits.join('')}</span>` : '';
 }
 function groupHeader(label, groupRows, key) {
@@ -1032,6 +1081,7 @@ let nexusKeySet = false;
 let currentManager = null;
 let currentPlatform = 'win32'; // the system the server runs on: the page leaves out what that system does not have
 let installingIds = new Set(); // Install pressed (or Install all running): shown as Downloading... until the row has its own state
+const copyingIds = new Set(); // Update pressed on a folder mod: its build is being copied
 let installAllBusy = false;
 let installSkipNote = []; // [{ title, why }] the last Install all skipped (a note at the top of the section until the next check)
 // Whether the updater can fetch this listing by itself: a GitHub link, or a Nexus link with a Nexus key set.
@@ -1058,7 +1108,7 @@ async function programHaveCall(id, what, body) {
 }
 function programNote(row) { return row.programLine ? `<div class="prog-note">${escapeHtml(row.programLine)}</div>` : ''; }
 function installableRows(rows) {
-    return (rows || []).filter((r) => r.notInstalled && !r.unverifiedExcluded && !r.dummyMaster && r.status === 'update_available' && hasDownload(r) && !r.sameAs && !r.notRegisteredYet); // a mod ModPacer is asking about is never part of a bulk install
+    return (rows || []).filter((r) => r.notInstalled && !r.unverifiedExcluded && !r.dummyMaster && r.status === 'update_available' && hasDownload(r) && !(currentManager === 'mo2' && isFolderMod(r)) && !r.sameAs && !r.notRegisteredYet); // a mod ModPacer is asking about is never part of a bulk install
 }
 // A Hub listing whose name is close to a mod already in Vortex (lib/vortex-name-match.js): asked once, under the description.
 function sameAsLine(row) {
@@ -1133,15 +1183,14 @@ function notInstalledAction(row) {
     const idAttr = `data-id="${escapeHtml(row.id)}"`;
     const inProgress = rowState.inProgressView(row);
     if (inProgress) return statHtml('info', escapeHtml(inProgress.label)) + (inProgress.bar != null ? `<div class="bar"><i style="width:${inProgress.bar}%"></i></div>` : '');
-    if (installingIds.has(row.id) && row.status === 'update_available') return `${statHtml('info', 'Downloading\u2026')}<div class="bar busy"><i></i></div>`;
+    if (installingIds.has(row.id) && row.status === 'update_available') return `${statHtml('info', isFolderMod(row) ? 'Copying\u2026' : 'Downloading\u2026')}<div class="bar busy"><i></i></div>`;
     if (row.status === 'downloaded') {
         const work = updateWorkHtml(row);
         if (work) return work;
-        if (mo2) return statHtml('ok', 'Downloaded');
+        if (mo2) return statHtml('ok', isFolderMod(row) ? 'Copied' : 'Downloaded');
         if (row.fomodMismatch || (row.isFomod && row.updatePreview)) return `<button class="primary" data-action="open-wizard" ${idAttr}${batchRunning ? ' disabled' : ''}>Install</button>`;
         if (row.updatePreview) return `<button class="primary" data-action="update" ${idAttr}${batchRunning ? ' disabled' : ''}>Install</button>`;
-        if (row.updateUnavailableReason) return `<div class="muted" style="font-size:0.75rem;text-align:right">${escapeHtml(rowState.waitingLine(row.updateUnavailableReason, vortexStartingByPlayer))}</div>`;
-        return '';
+        return noUpdateLine(row);
     }
     if (row.status === 'needs_you' || (row.urlKind === 'nexus' && !nexusKeySet)) {
         return webUrl(row.externalUrl) ? `<button data-action="open-link"${visitAttr(row)} data-url="${escapeHtml(webUrl(row.externalUrl))}">Open on Nexus</button>` : '';
@@ -1150,12 +1199,12 @@ function notInstalledAction(row) {
     const off = downloadFolderMissing || batchRunning || installAllBusy;
     const title = downloadFolderMissing ? ' title="Pick a download folder in Settings first"' : '';
     return mo2
-        ? `<button class="primary" data-action="download" ${idAttr}${off ? ' disabled' : ''}${title}>Download</button>`
+        ? `<button class="primary" data-action="download" ${idAttr}${off ? ' disabled' : ''}${title}>${isFolderMod(row) ? 'Get' : 'Download'}</button>`
         : `<button class="primary" data-action="install-new" ${idAttr}${off ? ' disabled' : ''}${title}>Install</button>`;
 }
 function renderNotInstalledRow(row) {
     const metaBits = [row.author ? escapeHtml(row.author) : null, trackedMeta(row)].filter(Boolean);
-    const err = row.error ? `<div class="changes" style="color:var(${row.errorWarn ? '--status-warning' : '--status-error'})">${escapeHtml(row.error)}</div>` : '';
+    const err = row.error ? `<div class="changes" style="color:var(${row.errorWarn ? '--status-warning' : '--status-error'})">${boldCheckNow(escapeHtml(row.error))}</div>` : '';
     const tag = row.tagline ? `<div class="tagline">${escapeHtml(row.tagline)}</div>` : '';
     const req = requiresLine(row);
     const same = sameAsLine(row);
@@ -1170,7 +1219,7 @@ function renderNotInstalledRow(row) {
     const newStatus = row.isNew && !/class="st"/.test(action) ? statHtml('info', 'New') : ''; // the status word, unless the row is already showing its own (Downloading...)
     return `<div class="row${modCovers.rowClass()}" data-row-id="${escapeHtml(row.id)}">
         <div><div class="name">${escapeHtml(row.title)}${nsfwPill(row)}</div><div class="meta">${metaBits.join(' &middot; ') || '&nbsp;'}</div>${countsLine(row)}</div>
-        <div><div class="ver">${escapeHtml(row.latestVersion || '?')}</div>${newDate ? `<div class="dt">${escapeHtml(newDate)}</div>` : ''}</div>
+        <div><div class="ver">${verWith(row.latestVersion || '?', row.latestVariant)}</div>${newDate ? `<div class="dt">${escapeHtml(newDate)}</div>` : ''}</div>
         <div class="right">${rowIconsHtml(row)}${newStatus}${action}${githubCurrentHtml(row)}</div>
         ${more}${err}
         ${modCovers.thumbHtml(row)}
@@ -1389,7 +1438,7 @@ function renderPlugins(state) {
     $('legendLine').innerHTML = legendHtml(allRows);
     $('gatherLine').textContent = gatherLineText(state, rows, autoCheckPending);
 
-    const pendingDownloadCount = rows.filter((r) => r.status === 'update_available' && !r.isProgram && !r.noDownload).length;
+    const pendingDownloadCount = rows.filter((r) => r.status === 'update_available' && !r.isProgram && !r.noDownload && !isFolderMod(r)).length;
     const searching = searchTerms.length > 0 && allRows.length > 0;
     $('downloadAllBtn').style.display = pendingDownloadCount > 0 && !searching ? '' : 'none'; // the bulk buttons act on the whole list, so they step aside while a search is on
     $('downloadAllBtn').textContent = `Download all (${pendingDownloadCount})`;
@@ -1432,10 +1481,14 @@ function renderPlugins(state) {
     if (fNew.length > 0) reportNewShown(fNew.map((r) => r.id));
     modCovers.afterPaint($('pluginList')); // fills the descriptions already known and starts watching what is on screen; nothing is asked for until a row is seen
 
-    // Also keep looking while a row is waiting on a Vortex that is still starting, so it flips to Update by itself.
-    const stillWorking = batchRunning || singleUpdating || installingIds.size > 0 || state.trackedReading || Object.keys(liveProgress).length > 0 || allRows.some((r) => r.status === 'queued' || r.status === 'downloading') || rows.some((r) => r.vortexWaiting) || state.vortexRetrying || state.vortexHelperState === 'vortex_running_helper_unreachable' || state.checking || rows.some((r) => r.status === 'queued' || r.status === 'downloading' || (r.status === 'downloaded' && !r.updatePreview && /^Waiting for Vortex/.test(r.updateUnavailableReason || '')));
-    if (stillWorking && !pollTimer) pollTimer = setInterval(pollTick, 1000);
-    if (!stillWorking && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    // Also keep looking while a row is waiting on a Vortex that is still starting, or a downloaded row has no answer yet, so it flips to Update by itself.
+    const stillWorking = batchRunning || singleUpdating || installingIds.size > 0 || state.trackedReading || Object.keys(liveProgress).length > 0 || allRows.some((r) => r.status === 'queued' || r.status === 'downloading') || rows.some((r) => r.vortexWaiting) || state.vortexRetrying || state.vortexHelperState === 'vortex_running_helper_unreachable' || state.checking;
+    const every = pollEveryMs(stillWorking, allRows);
+    if (every !== pollEvery) {
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = every ? setInterval(pollTick, every) : null;
+        pollEvery = every;
+    }
 }
 
 let stateSeq = 0, appliedSeq = 0, pollBusy = false;
@@ -1487,7 +1540,7 @@ $('checkNowBtn').addEventListener('click', async () => {
 $('downloadAllBtn').addEventListener('click', async () => {
     dropLeftover();
     const state = await api('GET', '/api/state');
-    const pending = (state.rows || []).filter((r) => r.status === 'update_available' && !r.notInstalled && !r.isProgram && !r.noDownload); // the not-installed listings have their own Install
+    const pending = (state.rows || []).filter((r) => r.status === 'update_available' && !r.notInstalled && !r.isProgram && !r.noDownload && !isFolderMod(r)); // the not-installed listings have their own Install; a folder mod has nothing to download
     await Promise.all(pending.map((r) => api('POST', `/api/plugins/${encodeURIComponent(r.id)}/download`, { how: 'download-all' })));
     refreshState();
 });
@@ -1533,6 +1586,9 @@ document.addEventListener('click', async (e) => {
         dropLeftover();
         await api('POST', `/api/plugins/${encodeURIComponent(el.dataset.id)}/download`);
         refreshState();
+    } else if (action === 'folder-update') {
+        e.preventDefault();
+        await folderUpdateClick(el.dataset.id);
     } else if (action === 'choose-file') {
         e.preventDefault();
         pickOpen.add(el.dataset.id);
@@ -1781,11 +1837,13 @@ async function openConfirm(id) {
     const cfg = await api('GET', '/api/settings');
     setClamped($('confirmTitle'), row.title);
     $('confirmUpdateBtn').textContent = updateLabel(row);
+    const intoText = [row.willInstallVersion || row.latestVersion, row.willInstallVersion ? null : row.latestVariant].filter(Boolean).join(' ');
+    const newText = [row.latestVersion, row.latestVariant].filter(Boolean).join(' ');
     $('confirmBody').innerHTML = row.updatePreview.notInVortex ? `
-        <div class="label">Install</div><div class="one-line" title="${escapeHtml(row.latestVersion)}">${escapeHtml(row.latestVersion)}</div>
+        <div class="label">Install</div><div class="one-line" title="${escapeHtml(newText)}">${escapeHtml(newText)}</div>
         <div class="label">In Vortex</div><div class="clamp2" title="Not there yet, so it's added as a new mod">Not there yet, so it's added as a new mod</div>
     ` : `
-        <div class="label">Update to</div><div class="one-line" title="${escapeHtml(row.willInstallVersion || row.latestVersion)}">${escapeHtml(row.willInstallVersion || row.latestVersion)}</div>
+        <div class="label">Update to</div><div class="one-line" title="${escapeHtml(intoText)}">${escapeHtml(intoText)}</div>
         <div class="label">Collection</div><div class="clamp2">${collectionLineHtml(row)}</div>
         <div class="label">Previous version</div><div>${previousVersionText(cfg)}</div>
     `;
@@ -1894,6 +1952,12 @@ async function runUpdateBatch(ids, { onStep } = {}) {
                     const ready = await downloadChosenFile(id, { needPreview: false });
                     try { renderPlugins(await api('GET', '/api/state')); } catch { /* the next refresh covers it */ }
                     if (!ready) { summary.skipped.push(id); continue; }
+                }
+                // A folder mod: its build is copied first. A copy that fails leaves its row with why and its button.
+                if (pre && folderReady(pre)) {
+                    const copied = await api('POST', `/api/plugins/${encodeURIComponent(id)}/download`, { how: 'update-all' });
+                    try { renderPlugins(await api('GET', '/api/state')); } catch { /* the next refresh covers it */ }
+                    if (!copied || copied.status !== 'downloaded') { summary.skipped.push(id); continue; }
                 }
                 // A FOMOD mod pauses the batch on its options screen; confirming installs it, Skip leaves it for later.
                 const rowNow = ((lastRenderedState && lastRenderedState.rows) || []).find((r) => r.id === id);
@@ -2029,6 +2093,29 @@ async function startUpdate(id) {
         else if (gate === 'none') await openConfirm(id); // the confirm card is up when this returns
     } finally { if (!kept) workingDone([id]); }
 }
+// Update on a folder mod, one press: copy the newest build, then the way every Update goes (the switched-off question, the confirm card or the FOMOD screen).
+async function folderUpdateClick(id) {
+    if (copyingIds.has(id)) return;
+    dropLeftover();
+    copyingIds.add(id);
+    if (lastRenderedState) renderPlugins(lastRenderedState);
+    let row = null;
+    try {
+        row = await api('POST', `/api/plugins/${encodeURIComponent(id)}/download`);
+        for (let i = 0; i < 2 && row && row.status === 'downloaded' && !row.updatePreview; i++) { // "can Update" may need a moment with Vortex
+            const st = await api('GET', '/api/state');
+            row = ((st && st.rows) || []).find((x) => x.id === id) || row;
+        }
+    } finally { copyingIds.delete(id); }
+    await refreshState();
+    if (!row || row.status !== 'downloaded' || !row.updatePreview) return; // the row says why, with its button
+    if (!row.isFomod) { await startUpdate(id); return; }
+    // a FOMOD: the same as its own button: the switched-off question first, then the options screen
+    let gate = 'cancel';
+    markWorking([id]);
+    try { gate = await disabledGate([id]); } finally { workingDone([id], { render: gate === 'cancel' }); }
+    if (gate !== 'cancel') await pickOptionsClick(id);
+}
 // "Update" on a mod Vortex has no version for, and "Update anyway": the row becomes a normal update, the latest is downloaded, and then it goes
 // the way every Update goes (the confirm card, the install, the old copy removed).
 async function updateAnywayClick(id) {
@@ -2139,7 +2226,7 @@ async function openConfirmInstallAll() {
     const state = await api('GET', '/api/state');
     const ni = (state.rows || []).filter((r) => r.notInstalled && !r.unverifiedExcluded && !r.dummyMaster && !r.isNew && r.status === 'update_available' && !r.isProgram && !r.sameAs && !r.notRegisteredYet);
     const mo2 = state.modManager === 'mo2';
-    const eligible = ni.filter(hasDownload);
+    const eligible = ni.filter((r) => hasDownload(r) && !(mo2 && isFolderMod(r))); // "Download all" leaves folder mods out
     if (eligible.length === 0) { renderPlugins(state); return; }
     const skipped = ni.filter((r) => !hasDownload(r));
     const needs = eligible.filter((r) => (r.requires || []).length > 0);
@@ -2433,6 +2520,7 @@ async function loadSettings() {
     $('showModPicturesToggle').classList.toggle('off', cfg.showModPictures === false);
     $('ignoreDisabledModsToggle').classList.toggle('off', !cfg.ignoreDisabledMods);
     adultConfirmed = !!cfg.adultConfirmed;
+    paintMo2Notes(cfg);
     $('deleteOldDownloadToggle').classList.toggle('off', !cfg.deleteOldDownloadAfterUpdate);
     $('skyrimInstallStatus').textContent = cfg.skyrimInstallPath ? '' : '';
     const typingKey = $('nexusApiKeyInput') && ($('nexusApiKeyInput').value !== '' || document.activeElement === $('nexusApiKeyInput'));
@@ -2449,6 +2537,37 @@ function paintMo2Folder(cfg) {
     warn.style.display = isMo2 && cfg.mo2Problem ? '' : 'none';
     warn.innerHTML = isMo2 && cfg.mo2Problem ? `&#9888;&#65039; ${escapeHtml(cfg.mo2Problem)}` : '';
 }
+
+// "Fill in download details for Mod Organizer 2" (Mod Organizer 2 only). On means the person agreed to notes in the downloads folder shown in that confirm; the
+// server turns it off when the downloads folder changes.
+let mo2NotesFolder = ''; // the downloads folder the confirm names
+function paintMo2Notes(cfg) {
+    $('mo2NotesLabel').style.display = cfg.modManager === 'mo2' ? '' : 'none';
+    $('mo2NotesToggle').classList.toggle('off', !cfg.mo2DownloadNotes);
+    $('mo2NotesLabel').title = cfg.downloadFolder ? '' : 'Pick a downloads folder first.';
+    mo2NotesFolder = cfg.downloadFolder || '';
+}
+function askMo2Notes(folder) {
+    return new Promise((resolve) => {
+        $('mo2NotesFolder').textContent = folder;
+        $('mo2NotesFolder').parentElement.title = folder;
+        $('mo2NotesOverlay').style.display = 'flex';
+        const done = (v) => { $('mo2NotesOverlay').style.display = 'none'; $('mo2NotesOnBtn').onclick = $('mo2NotesCancelBtn').onclick = null; resolve(v); };
+        $('mo2NotesOnBtn').onclick = () => done(true);
+        $('mo2NotesCancelBtn').onclick = () => done(false);
+    });
+}
+// -> whether the switch ends up on. Setup's Final options step calls this too, so both places ask the same question the same way (turning it off never asks).
+async function setMo2NotesSetting(turnOn) {
+    if (turnOn && (!mo2NotesFolder || !(await askMo2Notes(mo2NotesFolder)))) return false; // Cancel: nothing is saved, the switch stays off
+    const saved = await api('POST', '/api/settings', { mo2DownloadNotes: turnOn });
+    paintMo2Notes(saved);
+    return !!saved.mo2DownloadNotes;
+}
+$('mo2NotesToggle').parentElement.addEventListener('click', async (e) => {
+    e.preventDefault();
+    await setMo2NotesSetting($('mo2NotesToggle').classList.contains('off'));
+});
 
 // The Nexus key block in Settings. A dot and one word (Verified / Failed) from the shared nexus-key-check.js, the same as the setup step. A key already saved is checked once per
 // page load (queue: nexus-key-saved-status, 2026-10-01) -- `nexusKeyChecked` is the "cached for the session" flag and `nexusKeyState` holds the result so switching away and back
@@ -2565,7 +2684,12 @@ async function typedFolderProblem(key, folder) {
 async function saveFolderSetting(input, path) {
     const key = FOLDER_SETTING_KEYS[input.id];
     input.value = path;
+    const notesWereOn = key === 'downloadFolder' && !$('mo2NotesToggle').classList.contains('off');
     const saved = await api('POST', '/api/settings', { [key]: path });
+    if (key === 'downloadFolder' && saved && !saved.error) {
+        paintMo2Notes(saved);
+        if (notesWereOn && !saved.mo2DownloadNotes) await setMo2NotesSetting(true); // another downloads folder: asked again
+    }
     if (key === 'mo2Folder' || key === 'skyrimInstallPath' || key === 'vortexStagingFolder') await loadSettings(); // the server may have filled in the other folders
     else if (saved) paintMo2Folder(saved);
     // Every one of these three folders is something a Plugins-tab row depends on (queue:

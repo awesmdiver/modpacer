@@ -105,7 +105,9 @@ used here with the permission of the SkyrimNet author, Min (2026-10-04), and red
 
 ## Mod Organizer 2
 
-ModPacer reads **Mod Organizer 2**'s settings file (`ModOrganizer.ini`) and the active profile's mod list (`modlist.txt`) to find your folders and to know which mods are switched on and in what order (<https://github.com/ModOrganizer2/modorganizer>, GPL-3.0). Only the file formats were read from its public repository; **no Mod Organizer 2 code is included.** ModPacer never writes into its folders.
+ModPacer reads **Mod Organizer 2**'s settings file (`ModOrganizer.ini`) and the active profile's mod list (`modlist.txt`) to find your folders and to know which mods are switched on and in what order (<https://github.com/ModOrganizer2/modorganizer>, GPL-3.0). Only the file formats were read from its public repository; **no Mod Organizer 2 code is included.** ModPacer never writes into its folders, with one exception you switch on yourself: see below.
+
+**Fill in download details for Mod Organizer 2** (off by default) saves a small `.meta` note beside each download, in the downloads folder you agree to. The behaviour it copies, and the note's file name and key names, come from **Mod Organizer 2** (<https://github.com/ModOrganizer2/modorganizer>, GPL-3.0), read from its public source for facts only. The code that writes the note is ModPacer's own; **no Mod Organizer 2 code is included.**
 
 It also works with **Vortex** and **Nexus Mods**. None of their code is included beyond what is listed
 above.
