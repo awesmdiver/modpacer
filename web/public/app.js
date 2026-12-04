@@ -163,6 +163,7 @@ document.addEventListener('click', (e) => {
 let pollTimer = null;
 let pollEvery = 0; // the timer's interval in ms; 0 = no timer
 let autoCheckPending = true; // the page was just opened: a check starts by itself, so never show the empty "Not checked yet" card first
+let listShownOnce = false; // the list card has appeared: from then on a check never hides it again (renderPlugins)
 let vortexStartingByPlayer = false; // true while the Start Vortex popup is waiting (see startVortexUi)
 let lastRenderedState = null;
 // "Update all" batch (queue: fix-update-all, 2026-10-01): which row is being updated right now, whether a batch is
@@ -176,6 +177,21 @@ let batchWaiting = new Set();
 // A release with several files that could each be the mod (row.releaseChoice): which rows have the list open, which file is chosen, which have "Remember my choice" ticked.
 // Nothing is chosen or ticked until the person does it. Kept here (not in the row) because the rows are drawn again on every poll.
 const pickOpen = new Set(), pickChosen = new Map(), pickRemember = new Set(), gettingExtra = new Set();
+// Rows whose "What's new" the player opened with Show more. Kept here for the same reason: an updating row is drawn again every poll and
+// used to snap shut about a second after it was opened (director, 2026-12-01). Lasts for the session; a page reload forgets it.
+const changesOpen = new Set();
+// The "What's new" block of a row: long text starts collapsed with Show more, unless the player opened it.
+function whatsNewHtml(row) {
+    const rendered = renderMarkdownSafe(row.changelog);
+    const isLong = row.changelog.length > 220 || (row.changelog.match(/\r?\n/g) || []).length > 2;
+    const collapseId = `changes-${row.id}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const open = isLong && changesOpen.has(String(row.id));
+    return `<div class="changes">
+            <b>What's new:</b>
+            <div class="${isLong && !open ? 'ch-body ch-collapsed' : 'ch-body'}" id="${collapseId}">${rendered}</div>
+            ${isLong ? `<a href="#" class="ch-toggle" data-action="toggle-changes" data-target="${collapseId}" data-id="${escapeHtml(row.id)}">${open ? 'Show less' : 'Show more'}</a>` : ''}
+        </div>`;
+}
 function fileSizeText(bytes) {
     const n = Number(bytes) || 0;
     if (n < 1024) return `${n} ${n === 1 ? 'byte' : 'bytes'}`;
@@ -701,14 +717,7 @@ function renderRow(row) {
     // 2026-09-30: "the release notes he saw earlier are gone") -- it's still the same real
     // changelog either way, and losing it the moment a download finishes is never useful.
     if ((row.status === 'update_available' || row.status === 'queued' || row.status === 'downloading' || row.status === 'downloaded' || row.status === 'needs_you') && row.changelog) {
-        const rendered = renderMarkdownSafe(row.changelog);
-        const isLong = row.changelog.length > 220 || (row.changelog.match(/\r?\n/g) || []).length > 2;
-        const collapseId = `changes-${row.id}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-        changesHtml += `<div class="changes">
-            <b>What's new:</b>
-            <div class="${isLong ? 'ch-body ch-collapsed' : 'ch-body'}" id="${collapseId}">${rendered}</div>
-            ${isLong ? `<a href="#" class="ch-toggle" data-action="toggle-changes" data-target="${collapseId}">Show more</a>` : ''}
-        </div>`;
+        changesHtml += whatsNewHtml(row);
     }
 
     // Installed, but SkyrimNet's registry does not list it yet (its files are in an enabled mod, or a folder named for it): the one warning line.
@@ -745,35 +754,35 @@ function renderDownloadFolderBanner(missing) {
 const HELPER_BUSY_TEXT = "Vortex is open, but the Vortex Bridge isn't answering. Vortex may be busy. Press Retry to try again.";
 const OTHER_GAME_TEXT = 'Switch Vortex to Skyrim and click Check now.';
 const HELPER_STILL_TEXT = 'Still no answer. Vortex may still be busy. Try again in a moment.';
+// It sits on the gathering line under the summary pills (#gatherLine, which keeps its space), never in a banner above the page: it can come and go by itself, and a
+// banner pushed the whole page down and back up (UX principle 19, director 2026-12-03). While it shows it takes the line's place ("waiting for Vortex" is hidden).
+// The server only reports "not answering" after Vortex has stayed silent for a long stretch (lib/vortex-update.js applyStartingWindow: 90 s of unbroken silence while
+// Vortex.exe runs; or the automatic repeats ran out, about 3 minutes): before that a busy Vortex shows only "ModPacer is waiting for Vortex to respond." and the "?" pills.
 function renderVortexHelperBanner(helperState) {
-    // While an Update all removes old mods or waits for a busy Vortex, its own line says so (the Retry banner would offer a second path while the first is still waiting).
+    // While an Update all removes old mods or waits for a busy Vortex, its own line says so (the Retry link would offer a second path while the first is still waiting).
     const batchLine = removingOldMods || waitingForVortex;
+    const warn = (text, extra = '') => `<span class="req-warn gather-notice-text" title="${escapeHtml(text)}">&#9888;&#65039; ${escapeHtml(text)}</span>${extra}`;
+    const plain = (text, attr = '') => `<span class="gather-notice-text plain" title="${escapeHtml(text)}"${attr}>${escapeHtml(text)}</span>`;
+    let html = '';
     if (helperState === 'vortex_running_helper_unreachable' && !batchLine) {
         const busy = retryStage === 'busy';
-        $('vortexHelperBanner').innerHTML = `
-        <div class="callout callout--warning callout--plain">
-            <div class="callout__title">&#9888;&#65039; ${retryStage === 'still' ? HELPER_STILL_TEXT : HELPER_BUSY_TEXT}</div>
-            <div class="callout__actions"><button class="primary" data-action="retry-helper"${busy ? ' disabled' : ''}>${busy ? 'Retrying…' : 'Retry'}</button></div>
-        </div>`;
+        html = warn(retryStage === 'still' ? HELPER_STILL_TEXT : HELPER_BUSY_TEXT, `<button class="su-link su-inline" data-action="retry-helper"${busy ? ' disabled' : ''}>${busy ? 'Retrying…' : 'Retry'}</button>`);
     } else if (helperState === 'vortex_other_game' && !batchLine) {
-        $('vortexHelperBanner').innerHTML = `
-        <div class="callout callout--warning callout--plain">
-            <div class="callout__title">&#9888;&#65039; ${OTHER_GAME_TEXT}</div>
-        </div>`;
+        html = warn(OTHER_GAME_TEXT);
     } else if (batchLine) {
         const waiting = waitingForVortex || Object.values(liveProgress).some((p) => p && p.waiting);
-        $('vortexHelperBanner').innerHTML = `
-        <div class="callout callout--notice callout--plain" data-removing-old-mods>
-            <div class="callout__title">${waiting ? 'Waiting for Vortex…' : 'Removing old mods'}</div>
-        </div>`;
+        html = plain(waiting ? 'Waiting for Vortex…' : 'Removing old mods', ' data-removing-old-mods');
     } else if (pickingUp > 0) {
-        $('vortexHelperBanner').innerHTML = `
-        <div class="callout callout--notice callout--plain">
-            <div class="callout__title">Picking up where it stopped: ${pickingUp} left.</div>
-        </div>`;
-    } else {
-        $('vortexHelperBanner').innerHTML = '';
+        html = plain(`Picking up where it stopped: ${pickingUp} left.`);
     }
+    $('vortexHelperBanner').innerHTML = html;
+    $('gatherLine').classList.toggle('has-notice', html !== '');
+    syncGatherTitle();
+}
+// The line's hover is the whole text of whatever it shows (the notice wins while it is up).
+function syncGatherTitle() {
+    const line = $('gatherLine');
+    line.title = line.classList.contains('has-notice') ? '' : $('gatherText').textContent; // the notice's own words carry their hover
 }
 
 // Retry: one quick status call. Answers -> the banner goes and the page carries on with only what was left (in order).
@@ -909,23 +918,36 @@ function chooseStartupSection(updatesCount, upToDateCount, notInstalledCount, fi
 function startupCheckComplete(state, rows) {
     return !!state.lastCheckedAt && !state.checking && !autoCheckPending && !rows.some((r) => r.vortexWaiting);
 }
-// The muted line under the pills while ModPacer is still gathering (a check is running, the first one has not finished, or a row says "Waiting for Vortex..."): the pills only
-// count what is confirmed so far, so their numbers can still change. '' = nothing to say (the line is empty and hidden): a settled page, no Vortex in use (Mod Organizer 2, Vortex closed or
-// without the Bridge), a banner that already explains the wait (Bridge not answering, Vortex on another game), a setup or check error. Gone by itself, no "done" message.
-const GATHER_LINE_VORTEX = 'Still looking through Vortex. These numbers might shift.';
-const GATHER_LINE_PLAIN = 'Still looking through your mods. These numbers might shift.';
+// The line under the pills while ModPacer is still gathering (a check is running, the first one has not finished, or a row says "Waiting for Vortex..."): the pills then show "?"
+// instead of numbers that could still change (gatheringCounts), and the line is body text, not muted (director, 2026-12-03). '' = nothing to say (the line is empty and hidden): a
+// settled page, no Vortex in use (Mod Organizer 2, Vortex closed or without the Bridge), a banner that already explains the wait (Bridge not answering, Vortex on another game), a setup
+// or check error. Gone by itself, no "done" message.
+const GATHER_LINE_VORTEX = 'ModPacer is waiting for Vortex to respond.';
+const GATHER_LINE_PLAIN = 'ModPacer is reading your mods.';
+const GATHER_LINE_UPDATES = 'Checking for updates…';
+// True while the pills show "?": exactly when the Vortex / plain / updates line is up (never for the background read of the mods added with +, which changes no count).
+function gatheringCounts(state, rows, firstCheckPending, listShown = false) { return gatherLineBase(state, rows, firstCheckPending, listShown) !== ''; }
+// The list card (search and the mod list) stays hidden for as long as the pills say "?" on the way in (director, 2026-12-03: "the bottom section stays hidden until ModPacer is
+// ready to display everything"); it then appears whole. Once it has been shown, a later Check now never hides it again.
+// Never hidden while an update is running: its rows carry the progress the person is watching, and a Vortex wait mid-update must not hide them.
+function listWaitsForCounts(state, rows, firstCheckPending, updating, listShown = false) { return !updating && !listShown && gatheringCounts(state, rows, firstCheckPending); }
 const GATHER_LINE_TRACKED = 'Looking at the places you follow…'; // ModPacer 2.0: the mods added with the + button are being read in the background
-function gatherLineText(state, rows, firstCheckPending) {
-    const base = gatherLineBase(state, rows, firstCheckPending);
+function gatherLineText(state, rows, firstCheckPending, listShown = false) {
+    const base = gatherLineBase(state, rows, firstCheckPending, listShown);
     return base || (state && !state.error && !state.needsSetup && state.trackedReading ? GATHER_LINE_TRACKED : '');
 }
-function gatherLineBase(state, rows, firstCheckPending) {
+// One line, each stage in turn (director, 2026-12-03): reading your mods, then waiting for Vortex (only when it is slow), then checking for updates.
+// `listShown`: the list is already on screen (a later Check now): the line just says "Checking for updates…" unless Vortex is the wait.
+function gatherLineBase(state, rows, firstCheckPending, listShown = false) {
     if (!state || state.error || state.needsSetup) return '';
     if (state.modManager !== 'vortex') return '';
     if (state.helperInstalled === false || ['vortex_not_running', 'helper_not_installed', 'vortex_running_helper_unreachable', 'vortex_other_game'].includes(state.vortexHelperState)) return '';
+    // Vortex answered in this check and the update lookups are running: that is the news, even over a row still marked from the last check.
+    if (state.checking && state.checkStage === 'updates') return GATHER_LINE_UPDATES;
     // The automatic repeat (Vortex was still filling things in) is a Vortex wait too, even before a row says so: one line for it, so it never looks stuck.
     if (state.vortexRetrying || rows.some((r) => r.vortexWaiting)) return GATHER_LINE_VORTEX;
-    return (state.checking || firstCheckPending) ? GATHER_LINE_PLAIN : '';
+    if (!(state.checking || firstCheckPending)) return '';
+    return listShown ? GATHER_LINE_UPDATES : GATHER_LINE_PLAIN;
 }
 // While a search is on, the sections with a match open by themselves; the person's own clicks then go in searchOpen, so sectionState (what they had
 // before the first keystroke) is never touched and comes back exactly when the search is cleared.
@@ -966,9 +988,10 @@ function deployNoticeHtml() {
 function renderSelfUpdateLine(state) {
     const el = $('selfUpdateLine');
     const s = state && state.selfUpdate;
-    if (!s || !s.version) { el.innerHTML = ''; return; }
-    const link = /^https:\/\//i.test(String(s.url || '')) ? ` <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer">Get it</a>` : '';
-    el.innerHTML = `<div class="muted" data-self-update style="margin-top:12px">ModPacer ${escapeHtml(s.version)} is available.${link}</div>`;
+    if (!s || !s.version) { el.innerHTML = ''; el.title = ''; return; }
+    const link = /^https:\/\/fateless\.ai\/plugins\//i.test(String(s.url || '')) ? ` <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer">Get it</a>` : '';
+    el.innerHTML = `<span class="muted" data-self-update>ModPacer ${escapeHtml(s.version)} is available.${link}</span>`; // on the "Last checked" line, under the buttons: never a row of its own
+    el.title = `ModPacer ${s.version} is available.`;
 }
 
 function renderDeployLine(state) {
@@ -1374,7 +1397,7 @@ function renderPlugins(state) {
         $('topError').style.display = state.needsSetup || notFound ? 'none' : 'block';
         $('topError').textContent = state.needsSetup || notFound ? '' : state.error;
         $('summary').innerHTML = '';
-        $('gatherLine').textContent = '';
+        $('gatherText').textContent = '';
         $('pluginList').innerHTML = '';
         $('sortRow').style.display = 'none';
         $('subtitle').textContent = '';
@@ -1416,12 +1439,20 @@ function renderPlugins(state) {
     const niCounted = niRows; // excluded mods are not in niRows: they are counted in the Excluded pill and section only
     const excludedSorted = modSort === 'list' ? excludedAll.slice().sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'en', { sensitivity: 'base' })) : rowState.sortByName(excludedAll, modSort);
     const niSorted = modSort === 'list' ? niRows : rowState.sortByName(niRows, modSort);
-    paintSortRow(allRows.length > 0);
+    // While ModPacer is still gathering, every pill shows "?" in its own number colour instead of a count that could still shift (director, 2026-12-03),
+    // and the list card stays hidden until the real counts are in (then it appears whole; a later Check now keeps it on screen).
+    const gathering = gatheringCounts(state, rows, autoCheckPending, listShownOnce);
+    const updatingNow = batchRunning || singleUpdating || installingIds.size > 0 || Object.keys(liveProgress).length > 0 || allRows.some((r) => r.status === 'queued' || r.status === 'downloading');
+    const listWaits = listWaitsForCounts(state, rows, autoCheckPending, updatingNow, listShownOnce);
+    paintSortRow(allRows.length > 0 && !listWaits);
 
     // Every tile goes to its section (queue: every-summary-tile-goes-to-its-section); one with nothing to go to is plain, with no pointer or hover text.
-    const tile = (cls, target, hint, n, label) => target
-        ? `<div class="stat ${cls} go" data-action="goto-section" data-target="${target}" role="button" tabindex="0" title="${hint}"><div class="n">${n}</div><div class="l">${label}</div></div>`
-        : `<div class="stat ${cls}"><div class="n">${n}</div><div class="l">${label}</div></div>`;
+    const tile = (cls, target, hint, count, label) => {
+        const n = gathering ? '?' : count;
+        return target
+            ? `<div class="stat ${cls} go" data-action="goto-section" data-target="${target}" role="button" tabindex="0" title="${hint}"><div class="n">${n}</div><div class="l">${label}</div></div>`
+            : `<div class="stat ${cls}"><div class="n">${n}</div><div class="l">${label}</div></div>`;
+    };
     const upToDateCount = upToDate.filter((r) => !r.vortexWaiting && !r.versionUnconfirmed).length + notOnHub.length;
     chooseStartupSection(updates.length, upToDate.length, niCounted.length, startupCheckComplete(state, rows), newRows.length); // the same counts the section headers show
     $('summary').innerHTML = [
@@ -1436,7 +1467,9 @@ function renderPlugins(state) {
 
     // One legend for the whole page, under the summary tiles, so it is there even when every section is closed.
     $('legendLine').innerHTML = legendHtml(allRows);
-    $('gatherLine').textContent = gatherLineText(state, rows, autoCheckPending);
+    $('gatherText').textContent = gatherLineText(state, rows, autoCheckPending, listShownOnce);
+    syncGatherTitle(); // one fixed line that keeps its space (UX principle 19); on a narrow window the full text is the hover
+    $('gatherLine').classList.toggle('waiting', gathering); // body text while the pills say "?"; the + read line stays muted
 
     const pendingDownloadCount = rows.filter((r) => r.status === 'update_available' && !r.isProgram && !r.noDownload && !isFolderMod(r)).length;
     const searching = searchTerms.length > 0 && allRows.length > 0;
@@ -1477,8 +1510,11 @@ function renderPlugins(state) {
     if (rows.length === 0 && !state.lastCheckedAt) {
         html = (autoCheckPending || state.checking) ? `<p class="muted">Checking for updates&hellip;</p>` : `<p class="muted">Click <b>Check now</b> to look for mod updates.</p>`;
     }
+    if (listWaits) html = ''; // the whole card is hidden: "Checking for updates…" is on the status line in the top card
     $('pluginList').innerHTML = html;
-    if (fNew.length > 0) reportNewShown(fNew.map((r) => r.id));
+    $('listCard').hidden = listWaits;
+    if (!listWaits) listShownOnce = true;
+    if (fNew.length > 0 && !listWaits) reportNewShown(fNew.map((r) => r.id));
     modCovers.afterPaint($('pluginList')); // fills the descriptions already known and starts watching what is on screen; nothing is asked for until a row is seen
 
     // Also keep looking while a row is waiting on a Vortex that is still starting, or a downloaded row has no answer yet, so it flips to Update by itself.
@@ -1631,6 +1667,7 @@ document.addEventListener('click', async (e) => {
         if (!target) return;
         const collapsed = target.classList.toggle('ch-collapsed');
         el.textContent = collapsed ? 'Show more' : 'Show less';
+        if (el.dataset.id != null) { if (collapsed) changesOpen.delete(el.dataset.id); else changesOpen.add(el.dataset.id); } // kept open across redraws
     } else if (action === 'toggle-desc' || action === 'zoom-cover') {
         e.preventDefault();
         modCovers.handleAction(action, el);
@@ -2937,7 +2974,6 @@ async function autoCheckOnOpen(st) {
                 if (!s.checkingElsewhere) break;
             }
         }
-        $('pluginList').innerHTML = `<p class="muted">Checking for updates&hellip;</p>`;
         renderPlugins(await api('POST', '/api/check', { force: false }));
     } catch { refreshState(); } finally { $('checkNowBtn').disabled = false; }
 }

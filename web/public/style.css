@@ -44,7 +44,19 @@ input::placeholder, textarea::placeholder { color:var(--muted); opacity:1 }
 button:disabled, button.primary:disabled { background:var(--panel); border-color:var(--line); color:var(--muted); opacity:0.7; cursor:not-allowed; filter:none }
 /* Row action buttons (Update, Download) and Update all: a size down from the toolbar. */
 .row button, #updateAllBtn { font-size:0.75rem; padding:4px 11px }
-.top { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap }
+/* The name and the buttons on the first line; "Last checked..." and, right-aligned under the buttons, the new-version line on the second (no extra row). */
+.top { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-template-areas:"name btns" "sub sub"; column-gap:12px; align-items:center }
+.top-name { grid-area:name; margin:0 0 4px }
+.top-btns { grid-area:btns; justify-self:end; flex-wrap:wrap; justify-content:flex-end }
+.top-sub { grid-area:sub; display:flex; align-items:baseline; gap:12px; min-width:0 }
+.top-sub .subtitle { flex:1 1 auto; min-width:0; min-height:1.2rem }
+.self-update-line { flex:none; margin-left:auto; max-width:50%; font-size:0.8rem; line-height:1.2rem; text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+@media (max-width:640px) {
+  .top { grid-template-columns:minmax(0,1fr); grid-template-areas:"name" "sub" "btns" }
+  .top-sub { flex-wrap:wrap; row-gap:2px }
+  .self-update-line { margin-left:0; max-width:100%; text-align:left }
+  .top-btns { justify-self:start; justify-content:flex-start; margin-top:10px }
+}
 .summary { display:flex; gap:10px; flex-wrap:wrap; margin-top:14px }
 .stat { display:flex; align-items:center; gap:8px; border:1px solid var(--line); border-radius:8px; padding:10px 14px; background:var(--panel) }
 .stat .n { font-size:1.3rem; font-weight:600; line-height:1 }
@@ -97,10 +109,21 @@ button:disabled, button.primary:disabled { background:var(--panel); border-color
 .group-h { display:flex; justify-content:space-between; align-items:center; color:var(--muted); font-size:0.75rem; text-transform:uppercase; letter-spacing:0.05em; margin:20px 0 6px }
 .legend { text-transform:none; letter-spacing:0; display:flex; gap:14px }
 .legend span { display:inline-flex; gap:5px; align-items:center }
-.legend-line { display:flex; justify-content:flex-end; color:var(--muted); font-size:0.75rem; margin:10px 0 0 }
-.legend-line:empty { display:none }
-.gather-line { color:var(--muted); font-size:0.75rem; margin:10px 0 0 }
-.gather-line:empty { display:none }
+/* One row under the pills: the gathering line / Vortex notice on the left, the legend on the right (director, 2026-12-03: "use the space we already have").
+   The row is one fixed line whether either side shows or not, so nothing below moves when they come or go (UX principle 19).
+   The gathering line takes what the legend leaves; a long line ends in "..." rather than growing to two. */
+.status-row { display:flex; align-items:center; gap:14px; margin:10px 0 0; height:1.4rem }
+.legend-line { display:flex; justify-content:flex-end; flex:none; margin-left:auto; color:var(--muted); font-size:0.75rem; height:1.4rem; align-items:center; white-space:nowrap }
+.gather-line { flex:1 1 auto; min-width:0; color:var(--muted); font-size:0.75rem; height:1.4rem; line-height:1.4rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.gather-line.waiting { color:var(--text); font-size:0.85rem }
+/* The Vortex notice (not answering + Retry, another game, an Update all waiting / removing / picking up) sits on this same line, never in a banner above the page,
+   and takes its place while it shows. The words end in "..." on a narrow window; the Retry link always stays visible. */
+.gather-line.has-notice #gatherText { display:none }
+.gather-line.has-notice #vortexHelperBanner { display:flex; align-items:baseline; gap:8px; min-width:0; max-width:100% }
+.gather-line .gather-notice-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:0 }
+.gather-line .gather-notice-text.plain { color:var(--text); font-size:0.85rem }
+.gather-line button.su-link.su-inline { flex:none; font-size:0.8rem }
+.gather-line button.su-link.su-inline:disabled { color:var(--muted); opacity:1; background:none }
 /* Expandable sections: chevron + name + (count), the section's own action right-justified, the choice remembered. */
 .sec-h { cursor:pointer; user-select:none; flex-wrap:wrap; row-gap:6px }
 .sec-h .sec-t { display:inline-flex; align-items:center; gap:8px }

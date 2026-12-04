@@ -222,6 +222,11 @@
  * emits Vortex's own `remove-download` event (the Downloads page's Remove button) instead of the
  * non-existent `api.removeDownload`, reports success only when the record is really gone, and
  * answers `fileRemoved` per id. See removeDownloadAndFile.
+ *
+ * SCOPE ADDENDUM (v0.33.0, 2026-12-02) -- the change history for ModMender: history.js records every mod
+ * change Vortex makes (install, update, remove, on/off, rules, plugins, load order, profile switch) with the
+ * state before and after, and GET /history, /history/info and /history/picture read it. See history.js's
+ * header for what it hooks and why, and docs/USING-THE-BRIDGE.md recipe 13 for the entry format.
  */
 
 'use strict';
@@ -230,6 +235,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { createRecorder, nativePluginIds } = require('./history.js');
 
 const PORT = Number(process.env.VB_TEST_PORT) || 59595; // arbitrary, unlikely to collide -- vortex-collection-tools' own server uses 4321. VB_TEST_PORT is for tests only (a real Vortex may be holding 59595)
 // The two Skyrim games Vortex manages under their own game ids. Every route follows whichever of the two
@@ -320,7 +326,7 @@ const SHARED = globalThis[Symbol.for('vortex-bridge.shared')]
     || (globalThis[Symbol.for('vortex-bridge.shared')] = { stop: null, noticeShown: false });
 const PORT_RETRY_MS = Number(process.env.VB_TEST_RETRY_MS) || 5000;
 const PROBE_TIMEOUT_MS = Number(process.env.VB_TEST_PROBE_TIMEOUT_MS) || 4000; // /health answers on Vortex's own busy thread
-const PORT_BUSY_MESSAGE = `Another program is using the port ${PORT} the Vortex Bridge needs. Close it or restart Vortex.`;
+const PORT_BUSY_MESSAGE = `Another program is using port ${PORT}, which Vortex Bridge needs, so our tools can't reach Vortex. Close that program, then restart Vortex. Not sure which one? Restart your PC.`;
 
 function log(level, message, data) {
     try {
@@ -443,6 +449,24 @@ function getOneMod(api, modId) {
     const modState = (profile && profile.modState) || {};
     const mod = Object.prototype.hasOwnProperty.call(mods, modId) ? mods[modId] : null;
     return { ready: true, profileId, mod, enabled: !!(modState[modId] && modState[modId].enabled === true) };
+}
+
+// GET /categories (0.35.0): the game's mod categories exactly as Vortex keeps them,
+// state.persistent.categories[gameId] = { id: { name, parentCategory, order } } (Vortex's own
+// category_management/selectors.ts allCategories). A mod's attributes.category is one of these ids.
+// Query: game (skyrimse | skyrimvr, default the active one), like /history. `ready: false` while Vortex
+// has not loaded that game (no mods list, or no categories yet); Vortex's own selector would show an
+// empty set then, but a caller is better told to try again than handed "no categories".
+function getCategories(api, query) {
+    const params = new URLSearchParams(query || '');
+    const gameId = params.get('game') || skyrimGameId(api);
+    if (!SKYRIM_GAMES.includes(gameId)) return { status: 400, error: `game must be one of ${SKYRIM_GAMES.join(', ')}.` };
+    const state = api.store.getState();
+    const persistent = (state && state.persistent) || {};
+    const mods = persistent.mods ? persistent.mods[gameId] : undefined;
+    const categories = persistent.categories ? persistent.categories[gameId] : undefined;
+    if (!mods || !categories) return { status: 503, error: `Vortex has not loaded ${gameId} yet; try again in a moment.` };
+    return { status: 200, gameId, categories };
 }
 
 // Live "is Vortex genuinely blocked on a popup right now" signal -- see vortex-collection-tools' own
@@ -568,13 +592,17 @@ function toPluginIdLike(pluginName) {
 // See GET /plugins/:pluginName's own header comment above for the full "why this exists" writeup.
 // Returns { found: false, id } when Vortex has no live loadOrder entry for this plugin at all (never
 // seen it / it was never active this session) -- a real, valid state, not an error.
+// A plugin the game always loads (its own masters, DLCs, Creation Club and _ResourcePack.esl: Vortex's
+// "native" plugins, see nativePluginIds in history.js) reads as enabled: true, as Vortex's Plugins page
+// draws it. Vortex's saved flag for those is filler that flips between false and true (0.36.0).
 function getPluginLoadOrder(api, pluginName) {
     const state = api.store.getState();
     const loadOrder = state.loadOrder || {};
     const id = toPluginIdLike(pluginName);
     const entry = loadOrder[id];
     if (!entry) return { found: false, id };
-    return { found: true, id, name: entry.name, enabled: entry.enabled, loadOrder: entry.loadOrder };
+    const native = nativePluginIds(state, rawActiveGameIdFromState(state)).has(id);
+    return { found: true, id, name: entry.name, enabled: native ? true : entry.enabled, loadOrder: entry.loadOrder };
 }
 
 // The flags Vortex's Plugins page draws, read from Vortex's own plugin info
@@ -1114,6 +1142,452 @@ function deployModsAction(api) {
             },
             { manual: true },
         );
+    });
+}
+
+// --- Undo calls for ModMender (0.34.0) ------------------------------------------
+// Six writes the change recorder's undo audit found missing (recipe 13's "Putting a change back"
+// table). Each checks everything before changing anything, reads the result back from Vortex and
+// answers with before and after. Errors carry an HTTP status (400 bad body, 404 unknown thing, 409
+// refused because of Vortex's current state); anything else is a 500.
+const PROFILE_SWITCH_TIMEOUT_MS = Number(process.env.VB_TEST_SWITCH_TIMEOUT_MS) || 300000; // a switch deploys
+const INSTALL_ARCHIVE_TIMEOUT_MS = Number(process.env.VB_TEST_INSTALL_TIMEOUT_MS) || 600000;
+const PUT_FILES_MAX = 10000;
+const VORTEX_PLUGINS_HEADER = '# Automatically generated by Vortex';
+
+function undoError(status, message, extra) {
+    return Object.assign(new Error(message), { status, extra });
+}
+function ownKey(obj, key) {
+    return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+}
+// Vortex's user-data folder, the same derivation as _formatPathTemplate (the extension lives in
+// <userData>\plugins\<name>). VB_TEST_USERDATA is for tests only.
+function vortexUserDataFolder() {
+    return process.env.VB_TEST_USERDATA || path.resolve(__dirname, '..', '..');
+}
+
+// A profile of the Skyrim game the Bridge works on. `active` means its plugins are the ones in
+// Vortex's memory: settings.profiles.activeProfileId (profile_management/index.ts), not the per-game
+// lastActiveProfile, which still names a Skyrim profile while another game is open.
+function skyrimProfile(api, profileId) {
+    if (typeof profileId !== 'string' || !profileId) throw undoError(400, 'Body must include profileId as a non-empty string.');
+    const state = api.store.getState();
+    const profiles = (state.persistent && state.persistent.profiles) || {};
+    const profile = ownKey(profiles, profileId) ? profiles[profileId] : undefined;
+    if (!profile) throw undoError(404, `No profile "${profileId}" in Vortex.`);
+    const gameId = skyrimGameIdFromState(state);
+    if (profile.gameId !== gameId) throw undoError(409, `Profile "${profileId}" is for ${profile.gameId}, not ${gameId}.`);
+    const activeId = state.settings && state.settings.profiles ? state.settings.profiles.activeProfileId : undefined;
+    return { profile, gameId, active: activeId === profileId };
+}
+
+// 1. A mod on or off in a NAMED profile. Vortex's own setModEnabled(profileId, modId, enabled)
+// (profile_management/actions/profiles.ts) already takes any profile id; its reducer writes
+// persistent.profiles[profileId].modState[modId].enabled. Only dispatched when the flag differs.
+// The active profile still needs a deploy to link or unlink files; another profile's files follow
+// when Vortex switches to it (a switch deploys).
+function setModEnabledInProfile(api, body) {
+    const { profileId, modId, enable } = body;
+    if (typeof modId !== 'string' || !modId || typeof enable !== 'boolean') {
+        throw undoError(400, 'Body must include profileId, modId and a boolean enable.');
+    }
+    const { gameId, active } = skyrimProfile(api, profileId);
+    if (!ownKey(getAllMods(api), modId)) throw undoError(404, `No mod "${modId}" in ${gameId}.`);
+    const read = () => {
+        const p = api.store.getState().persistent.profiles[profileId] || {};
+        const m = p.modState && p.modState[modId];
+        return { enabled: !!(m && m.enabled === true) };
+    };
+    const before = read();
+    if (before.enabled !== enable) {
+        const { actions } = require('vortex-api');
+        api.store.dispatch(actions.setModEnabled(profileId, modId, enable));
+    }
+    const after = read();
+    return { profileId, active, modId, before, after, changed: before.enabled !== after.enabled };
+}
+
+// The saved plugin list of a profile that is NOT active: <userData>\<game>\profiles\<id>\plugins.txt.
+// Vortex keeps only the active profile's plugins in memory (state.loadOrder); for every other
+// profile the list lives in this file, which profile_management copies into the game's own folder
+// when the profile is switched to (registerProfileFile in gamebryo_plugin_management/index.ts,
+// syncFromProfile in profile_management/sync.ts), and Vortex then reads it as the load order.
+// Format, as PluginPersistor.writeFiles writes it for Skyrim SE / VR: latin1, the line
+// "# Automatically generated by Vortex", one plugin per line in load order, "*" before an enabled
+// one, CRLF. Keeping that header matters: a file without it is read as changed by another program.
+function profilePluginsFile(gameId, profileId) {
+    return path.join(vortexUserDataFolder(), gameId, 'profiles', profileId, 'plugins.txt');
+}
+function readProfilePlugins(gameId, profileId) {
+    const file = profilePluginsFile(gameId, profileId);
+    let text;
+    try { text = fs.readFileSync(file, 'latin1'); }
+    catch (err) {
+        if (err.code === 'ENOENT') throw undoError(404, `Profile "${profileId}" has no saved plugin list yet.`);
+        throw err;
+    }
+    const entries = [];
+    for (const raw of text.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        const enabled = line.startsWith('*');
+        const name = enabled ? line.slice(1) : line;
+        entries.push({ name, id: toPluginIdLike(name), enabled });
+    }
+    return { file, entries };
+}
+function writeProfilePlugins(file, entries) {
+    const text = VORTEX_PLUGINS_HEADER + '\r\n' + entries.map((e) => (e.enabled ? '*' : '') + e.name).join('\r\n') + '\r\n';
+    const tmp = `${file}.vortex-bridge.tmp`;
+    fs.writeFileSync(tmp, Buffer.from(text, 'latin1'));
+    fs.renameSync(tmp, file);
+}
+
+// The active profile's plugins in load order, from state.loadOrder (a plugin with no place, -1,
+// goes last, as PluginPersistor.doSerialize ranks it).
+function activePluginOrder(api) {
+    const lo = api.store.getState().loadOrder || {};
+    const rank = (id) => (typeof lo[id].loadOrder === 'number' && lo[id].loadOrder >= 0 ? lo[id].loadOrder : Number.MAX_SAFE_INTEGER);
+    return Object.keys(lo)
+        .sort((a, b) => rank(a) - rank(b))
+        .map((id) => ({ name: lo[id].name || id, id, enabled: lo[id].enabled === true }));
+}
+
+// 2. A plugin on or off in a NAMED profile. Active profile: the same SET_PLUGIN_ENABLED dispatch as
+// POST /plugins/:name/set-enabled, except that a plugin Vortex does not list is refused (404) rather
+// than added with loadOrder -1. Any other profile: its saved plugins.txt (above) gets the "*" set or
+// cleared; nothing else in the file changes. The change recorder does not see a file edit.
+function setPluginEnabledInProfile(api, body) {
+    const { profileId, pluginName, enabled } = body;
+    if (typeof pluginName !== 'string' || !pluginName || typeof enabled !== 'boolean') {
+        throw undoError(400, 'Body must include profileId, pluginName and a boolean enabled.');
+    }
+    const { gameId, active } = skyrimProfile(api, profileId);
+    const id = toPluginIdLike(pluginName);
+    if (active) {
+        const before = getPluginLoadOrder(api, pluginName);
+        if (!before.found) throw undoError(404, `Vortex does not list the plugin "${pluginName}" in profile "${profileId}".`);
+        if (before.enabled !== enabled) setPluginEnabledAction(api, before.name || pluginName, enabled);
+        const after = getPluginLoadOrder(api, pluginName);
+        return {
+            profileId, active, where: 'vortex', pluginName, id,
+            before: { enabled: before.enabled, loadOrder: before.loadOrder },
+            after: { enabled: after.enabled, loadOrder: after.loadOrder },
+            changed: before.enabled !== after.enabled,
+        };
+    }
+    const { file, entries } = readProfilePlugins(gameId, profileId);
+    const idx = entries.findIndex((e) => e.id === id);
+    if (idx === -1) throw undoError(404, `Profile "${profileId}" does not list the plugin "${pluginName}".`);
+    const before = { enabled: entries[idx].enabled, loadOrder: idx };
+    if (before.enabled !== enabled) {
+        entries[idx] = { ...entries[idx], enabled };
+        writeProfilePlugins(file, entries);
+    }
+    const reread = readProfilePlugins(gameId, profileId).entries;
+    const j = reread.findIndex((e) => e.id === id);
+    const after = { enabled: j === -1 ? null : reread[j].enabled, loadOrder: j };
+    return { profileId, active, where: 'profile-file', pluginName, id, before, after, changed: before.enabled !== after.enabled };
+}
+
+// Works out the new order. Either { plugin, after } (put one plugin right after another, after:null
+// = the top; the same shape the history's loadOrderMoved entries record), or { order: [names] }
+// (those plugins take, in this order, the places they hold now; every other plugin keeps its place,
+// so a whole-profile list rewrites everything and a partial list never moves anything it leaves out).
+function plannedPluginOrder(current, body) {
+    const idx = new Map(current.map((e, i) => [e.id, i]));
+    if (Array.isArray(body.order)) {
+        if (body.order.length === 0 || body.order.some((n) => typeof n !== 'string' || !n)) {
+            throw undoError(400, 'order must be a non-empty list of plugin names.');
+        }
+        const ids = body.order.map(toPluginIdLike);
+        if (new Set(ids).size !== ids.length) throw undoError(400, 'order names a plugin twice.');
+        const missing = body.order.filter((n, i) => !idx.has(ids[i]));
+        if (missing.length) throw undoError(404, `The profile does not list: ${missing.slice(0, 20).join(', ')}${missing.length > 20 ? ' ...' : ''}`, { missing });
+        const slots = ids.map((id) => idx.get(id)).sort((a, b) => a - b);
+        const next = current.slice();
+        slots.forEach((slot, k) => { next[slot] = current[idx.get(ids[k])]; });
+        return { next, plugin: null };
+    }
+    if (typeof body.plugin !== 'string' || !body.plugin || !ownKey(body, 'after') || (body.after !== null && (typeof body.after !== 'string' || !body.after))) {
+        throw undoError(400, 'Body must include either order (a list of plugin names) or plugin and after (a plugin name, or null for the top).');
+    }
+    const pid = toPluginIdLike(body.plugin);
+    const aid = body.after === null ? null : toPluginIdLike(body.after);
+    if (!idx.has(pid)) throw undoError(404, `The profile does not list the plugin "${body.plugin}".`);
+    if (aid !== null && !idx.has(aid)) throw undoError(404, `The profile does not list the plugin "${body.after}".`);
+    if (aid === pid) throw undoError(400, 'A plugin cannot follow itself.');
+    const next = current.filter((e) => e.id !== pid);
+    const at = aid === null ? 0 : next.findIndex((e) => e.id === aid) + 1;
+    next.splice(at, 0, current[idx.get(pid)]);
+    return { next, plugin: pid };
+}
+function placeOf(list, id) {
+    const i = list.findIndex((e) => e.id === id);
+    return { loadOrder: i, after: i > 0 ? list[i - 1].id : null };
+}
+
+// 3. Set the load order in a NAMED profile. Vortex's Plugins page has no drag: its order comes from
+// the LOOT sort, which dispatches updatePluginOrder(sorted, false, autoEnable) (autosort.ts), and
+// other extensions use the public 'set-plugin-list' event, which dispatches the same action
+// (gamebryo_plugin_management/index.ts -> util/onSetPluginList.ts). The active profile gets that
+// event with the WHOLE new order and setEnabled false (so no plugin is switched on or off); any other
+// profile gets its saved plugins.txt rewritten in the new order with every "*" kept.
+// When LOOT's automatic sort is on (autoSortOn), Vortex re-sorts after the next deploy and can undo
+// this: the caller decides what to do about that.
+function setPluginOrderInProfile(api, body) {
+    const { profileId } = body;
+    const { gameId, active } = skyrimProfile(api, profileId);
+    const state = api.store.getState();
+    const autoSortOn = !!(state.settings && state.settings.plugins && state.settings.plugins.autoSort);
+    const names = (list) => list.map((e) => e.name);
+    if (active) {
+        if (typeof api.events.listenerCount === 'function' && api.events.listenerCount('set-plugin-list') === 0) {
+            return { supported: false, reason: "This Vortex has no 'set-plugin-list' handler, so the load order cannot be set." };
+        }
+        const current = activePluginOrder(api);
+        const { next, plugin } = plannedPluginOrder(current, body);
+        const changed = next.some((e, i) => e.id !== current[i].id);
+        if (changed) api.events.emit('set-plugin-list', names(next), false);
+        const after = activePluginOrder(api);
+        const result = { profileId, active, where: 'vortex', autoSortOn, before: { order: names(current) }, after: { order: names(after) }, changed: after.some((e, i) => !current[i] || e.id !== current[i].id) };
+        if (plugin) { result.before.plugin = placeOf(current, plugin); result.after.plugin = placeOf(after, plugin); }
+        return result;
+    }
+    const { file, entries } = readProfilePlugins(gameId, profileId);
+    const { next, plugin } = plannedPluginOrder(entries, body);
+    const changed = next.some((e, i) => e.id !== entries[i].id);
+    if (changed) writeProfilePlugins(file, next);
+    const after = readProfilePlugins(gameId, profileId).entries;
+    const result = { profileId, active, where: 'profile-file', autoSortOn, before: { order: names(entries) }, after: { order: names(after) }, changed: after.some((e, i) => !entries[i] || e.id !== entries[i].id) };
+    if (plugin) { result.before.plugin = placeOf(entries, plugin); result.after.plugin = placeOf(after, plugin); }
+    return result;
+}
+
+// 4. Switch the active profile, the way Vortex's collections extension does it (collections/index.ts
+// onSwitchProfile): listen once for 'profile-did-change', then dispatch SET_NEXT_PROFILE (a
+// safeCreateAction, so the plain {type, payload} object is the action). profile_management then
+// purges, swaps the profile files and deploys the new profile, which can take minutes and keeps the
+// Bridge's port busy. Only within the Skyrim game Vortex has open: switching games is refused.
+async function switchActiveProfile(api, body, timeoutMs) {
+    const { profileId } = body;
+    const { gameId } = skyrimProfile(api, profileId);
+    const state = api.store.getState();
+    if (rawActiveGameIdFromState(state) !== gameId) {
+        throw undoError(409, `Vortex has ${rawActiveGameIdFromState(state) || 'no game'} open, not ${gameId}; switching games is not done through the Bridge.`);
+    }
+    const read = () => {
+        const s = api.store.getState();
+        const id = s.settings && s.settings.profiles ? s.settings.profiles.activeProfileId : undefined;
+        const p = id && s.persistent.profiles ? s.persistent.profiles[id] : undefined;
+        return { profileId: id || null, name: p ? (p.name || id) : null };
+    };
+    const before = read();
+    if (before.profileId === profileId) return { before, after: before, changed: false };
+    if (!api.events || typeof api.events.once !== 'function') {
+        return { supported: false, reason: "Vortex's event system is missing, so the switch cannot be followed." };
+    }
+    const limit = timeoutMs || PROFILE_SWITCH_TIMEOUT_MS;
+    let listener;
+    const finished = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), limit);
+        listener = (newId) => { clearTimeout(timer); resolve({ newId }); };
+        api.events.once('profile-did-change', listener);
+        api.store.dispatch({ type: 'SET_NEXT_PROFILE', payload: { profileId } });
+    });
+    const after = read();
+    if (!finished) {
+        if (typeof api.events.removeListener === 'function') api.events.removeListener('profile-did-change', listener);
+        throw undoError(504, `Vortex did not finish switching within ${Math.round(limit / 1000)} seconds. Read GET /profiles to see where it ended up.`, { before, after, ...getSessionSignals(api) });
+    }
+    if (after.profileId !== profileId) {
+        throw undoError(500, `Vortex switched to "${after.profileId}" instead of "${profileId}".`, { before, after });
+    }
+    return { before, after, changed: true };
+}
+
+// 5. Install a download through Vortex's own installer, replaying stored FOMOD choices. This is the
+// 'start-install-download' event every Vortex install button emits (mod_management/index.ts ->
+// eventHandlers.ts onStartInstallDownload -> InstallManager.install), with IInstallOptions
+// { choices, unattended, allowAutoEnable:false }: a collection replays a member's choices the same
+// way (InstallManager passes dep.installerChoices as `choices`), and the FOMOD installer skips its
+// dialog when choices are given and unattended is true (installer_fomod_ipc/installer.ts).
+// allowAutoEnable:false leaves the new mod off and does not deploy: the caller turns it on (call 1).
+// What it cannot do, said plainly rather than guessed:
+//   - Vortex picks the mod id (from the archive and its metadata); no install option sets it. A
+//     requested modId is checked to be free and compared afterwards (idMatched), never forced.
+//   - An id Vortex finds taken, or the same archive already installed, makes Vortex ASK the player
+//     (replace / variant / version dialogs, InstallManager queryUserReplace and userVersionChoice):
+//     both are refused here (409) before anything starts.
+//   - Only FOMOD choices can be replayed; another installer type is answered supported:false.
+//   - Fetching an archive that is no longer on disk stays the caller's job.
+async function installArchiveThroughVortex(api, body, timeoutMs) {
+    const { archiveId, choices, modId, name } = body;
+    if (typeof archiveId !== 'string' || !archiveId) throw undoError(400, 'Body must include archiveId (the download id) as a non-empty string.');
+    if (choices !== undefined && choices !== null && (typeof choices !== 'object' || Array.isArray(choices))) {
+        throw undoError(400, 'choices must be the installerChoices object Vortex stored, or left out.');
+    }
+    if (modId !== undefined && (typeof modId !== 'string' || !modId)) throw undoError(400, 'modId must be a non-empty string when given.');
+    if (name !== undefined && (typeof name !== 'string' || !name)) throw undoError(400, 'name must be a non-empty string when given.');
+    if (choices && choices.type !== undefined && choices.type !== 'fomod') {
+        return { supported: false, reason: `Only FOMOD installer choices can be replayed; these are "${choices.type}".` };
+    }
+    if (!api.events || typeof api.events.emit !== 'function'
+        || (typeof api.events.listenerCount === 'function' && api.events.listenerCount('start-install-download') === 0)) {
+        return { supported: false, reason: "This Vortex has no 'start-install-download' handler, so it cannot install through its own installer." };
+    }
+    const gameId = skyrimGameId(api);
+    const downloads = getAllDownloads(api);
+    if (!ownKey(downloads, archiveId)) throw undoError(404, `No download "${archiveId}" in Vortex's downloads list.`);
+    if (downloads[archiveId].state !== 'finished') throw undoError(409, `Download "${archiveId}" is not finished (${downloads[archiveId].state}).`);
+    const mods = getAllMods(api);
+    if (modId && ownKey(mods, modId)) {
+        throw undoError(409, `A mod "${modId}" is already installed; Vortex would ask the player whether to replace it. Remove it first.`);
+    }
+    const holder = Object.keys(mods).find((id) => mods[id] && mods[id].archiveId === archiveId);
+    if (holder) {
+        throw undoError(409, `This download is already installed as mod "${holder}"; Vortex would ask the player what to do. Remove it first.`);
+    }
+
+    const options = { allowAutoEnable: false };
+    if (choices) { options.choices = choices; options.unattended = true; }
+    const limit = timeoutMs || INSTALL_ARCHIVE_TIMEOUT_MS;
+    const outcome = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ timedOut: true }), limit);
+        api.events.emit('start-install-download', archiveId, options, (err, newId) => {
+            clearTimeout(timer);
+            resolve({ err, newId });
+        });
+    });
+    if (outcome.timedOut) {
+        throw undoError(504, `Vortex did not finish the install within ${Math.round(limit / 1000)} seconds. It may be asking the player a question; read GET /mods before trying again.`, getSessionSignals(api));
+    }
+    if (outcome.err) throw undoError(500, `Vortex's installer failed: ${outcome.err.message || outcome.err}`);
+    const newId = outcome.newId;
+    let mod = newId ? getAllMods(api)[newId] : undefined;
+    if (!mod) throw undoError(500, `Vortex reported the install as done, but no mod "${newId}" is in its list.`);
+    const modNameOf = (m) => { const a = (m && m.attributes) || {}; return a.customFileName || a.logicalFileName || a.fileName || a.name || m.installationPath || newId; };
+    if (name && modNameOf(mod) !== name) {
+        setModAttributes(api, newId, { customFileName: name });
+        mod = getAllMods(api)[newId];
+    }
+    const stored = mod.attributes ? mod.attributes.installerChoices : undefined;
+    return {
+        before: { mod: null },
+        after: {
+            modId: newId, name: modNameOf(mod), state: mod.state || null, archiveId: mod.archiveId === undefined ? null : mod.archiveId,
+            installerChoices: stored === undefined ? null : stored,
+        },
+        idMatched: modId ? newId === modId : null,
+        choicesMatched: choices ? JSON.stringify(stored) === JSON.stringify(choices) : null,
+        gameId,
+    };
+}
+
+// 6. Put files into ONE mod's staging folder (<staging>\<installationPath>), and nowhere else.
+// Body { modId, files:[{ path, from? , base64? }], overwrite? }: `path` is relative to the mod's
+// folder; `from` is an absolute path of a file to copy, `base64` the file's bytes. Everything is
+// checked before the first byte is written: no absolute path, drive, "..", ":" or NUL in `path`; the
+// resolved target stays inside the mod folder; the nearest existing folder on the way (real path,
+// so a junction or link cannot lead out) is inside it too; an existing target is a plain file and is
+// only replaced with overwrite:true. Does not deploy: the next deploy links the files.
+function putFilesIntoMod(api, body) {
+    const { modId, files } = body;
+    const overwrite = body.overwrite === true;
+    if (typeof modId !== 'string' || !modId || !Array.isArray(files) || files.length === 0) {
+        throw undoError(400, 'Body must include modId and a non-empty files list.');
+    }
+    if (files.length > PUT_FILES_MAX) throw undoError(400, `At most ${PUT_FILES_MAX} files per call.`);
+    const mods = getAllMods(api);
+    if (!ownKey(mods, modId)) throw undoError(404, `No mod "${modId}" in ${skyrimGameId(api)}.`);
+    const folderName = mods[modId].installationPath;
+    if (typeof folderName !== 'string' || !folderName || folderName.includes('/') || folderName.includes('\\') || folderName === '.' || folderName === '..') {
+        throw undoError(409, `Mod "${modId}" has no usable staging folder name.`);
+    }
+    const { stagingFolder } = getVortexPaths(api);
+    if (!stagingFolder) throw undoError(409, 'Vortex has no staging folder set for this game.');
+    const modFolder = path.join(stagingFolder, folderName);
+    let realModFolder;
+    try {
+        if (!fs.statSync(modFolder).isDirectory()) throw new Error('not a folder');
+        realModFolder = fs.realpathSync(modFolder);
+    } catch { throw undoError(409, `Mod "${modId}"'s staging folder does not exist.`); }
+    const inside = (root, p) => { const rel = path.relative(root, p); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); };
+    const insideOrSame = (root, p) => p === root || inside(root, p);
+
+    const plan = [];
+    const seen = new Set();
+    for (const f of files) {
+        const rel = f && f.path;
+        if (typeof rel !== 'string' || !rel || rel.includes('\0') || rel.includes(':') || path.isAbsolute(rel) || path.win32.isAbsolute(rel) || path.posix.isAbsolute(rel)) {
+            throw undoError(400, `Refused path ${JSON.stringify(rel)}: it must be relative to the mod's folder.`);
+        }
+        if (rel.split(/[\\/]+/).some((seg) => seg === '..')) throw undoError(400, `Refused path ${JSON.stringify(rel)}: ".." is not allowed.`);
+        const target = path.resolve(modFolder, rel);
+        if (!inside(modFolder, target)) throw undoError(400, `Refused path ${JSON.stringify(rel)}: it leads outside the mod's folder.`);
+        const key = target.toLowerCase();
+        if (seen.has(key)) throw undoError(400, `The path ${JSON.stringify(rel)} is listed twice.`);
+        seen.add(key);
+        const hasFrom = f.from !== undefined;
+        const hasData = f.base64 !== undefined;
+        if (hasFrom === hasData) throw undoError(400, `File ${JSON.stringify(rel)} needs exactly one of from or base64.`);
+        if (hasFrom) {
+            if (typeof f.from !== 'string' || !path.isAbsolute(f.from)) throw undoError(400, `File ${JSON.stringify(rel)}: from must be an absolute path.`);
+            let st;
+            try { st = fs.statSync(f.from); } catch { st = null; }
+            if (!st || !st.isFile()) throw undoError(404, `File ${JSON.stringify(rel)}: ${f.from} is not a file.`);
+        } else if (typeof f.base64 !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(f.base64)) {
+            throw undoError(400, `File ${JSON.stringify(rel)}: base64 is not valid.`);
+        }
+        // the nearest folder that exists on the way must really be inside the mod folder
+        let probe = path.dirname(target);
+        while (!fs.existsSync(probe) && insideOrSame(modFolder, probe)) probe = path.dirname(probe);
+        let realProbe;
+        try { realProbe = fs.realpathSync(probe); } catch { realProbe = null; }
+        if (!realProbe || !insideOrSame(realModFolder, realProbe)) throw undoError(400, `Refused path ${JSON.stringify(rel)}: it leads outside the mod's folder.`);
+        let existing = null;
+        try { existing = fs.lstatSync(target); } catch { existing = null; }
+        if (existing && !existing.isFile()) throw undoError(409, `${JSON.stringify(rel)} already exists and is not a plain file.`);
+        if (existing && !overwrite) throw undoError(409, `${JSON.stringify(rel)} already exists; send overwrite:true to replace it.`);
+        plan.push({ rel, target, from: hasFrom ? f.from : null, data: hasData ? f.base64 : null, before: existing ? { exists: true, size: existing.size } : { exists: false, size: null } });
+    }
+
+    const results = [];
+    for (const p of plan) {
+        fs.mkdirSync(path.dirname(p.target), { recursive: true });
+        if (!insideOrSame(realModFolder, fs.realpathSync(path.dirname(p.target)))) {
+            throw undoError(500, `Stopped at ${JSON.stringify(p.rel)}: its folder resolved outside the mod's folder. ${results.length} file(s) were written before it.`, { results });
+        }
+        if (p.from) fs.copyFileSync(p.from, p.target);
+        else fs.writeFileSync(p.target, Buffer.from(p.data, 'base64'));
+        let st = null;
+        try { st = fs.statSync(p.target); } catch { st = null; }
+        results.push({ path: p.rel, before: p.before, after: st ? { exists: true, size: st.size } : { exists: false, size: null } });
+    }
+    return { modId, folder: modFolder, results };
+}
+
+// Shared shape of the undo routes: read the JSON body, run fn, answer once (a route must compute
+// its whole body before writeHead; see section 5 of the guide). A result with supported:false is
+// still a 200, like the other routes that answer it.
+function answerUndoRoute(req, res, route, fn) {
+    readJsonBody(req).then(async (body) => {
+        let status = 200;
+        let payload;
+        try {
+            if (!body || typeof body !== 'object' || Array.isArray(body)) throw undoError(400, 'The body must be a JSON object.');
+            payload = { ok: true, ...(await fn(body)) };
+        } catch (err) {
+            if (!err.status) log('error', `[vortex-bridge] ${route} failed`, err.message);
+            status = err.status || 500;
+            payload = { error: err.message, ...(err.extra || {}) };
+        }
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+    }).catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Invalid JSON body: ${err.message}` }));
     });
 }
 
@@ -1698,6 +2172,62 @@ function getVortexPaths(api) {
     };
 }
 
+// The change recorder for ModMender (0.33.0): see history.js's header for what it hooks and why. One per
+// Vortex session; null until main() starts it (and in tests that do not ask for it).
+let recorder = null;
+function startRecorder(api) {
+    if (recorder) return recorder;
+    try {
+        recorder = createRecorder({ api, log, dir: process.env.VB_TEST_HISTORY_DIR || undefined, games: SKYRIM_GAMES });
+        recorder.attach();
+    } catch (err) {
+        log('warn', '[vortex-bridge] change history could not start; Vortex goes on without it', err && err.message);
+        recorder = null;
+    }
+    return recorder;
+}
+
+// Changes Vortex makes while fn runs share one batch id in the history (a batch route's many mods are one
+// change for ModMender's Undo this). label null: no batch. Never lets the recorder break the route.
+function inHistoryBatch(label, fn) {
+    let token = null;
+    try { if (recorder && label) token = recorder.beginBatch(label); } catch { token = null; }
+    const end = () => { try { if (token) recorder.endBatch(token); } catch { /* never */ } };
+    let result;
+    try { result = fn(); } catch (err) { end(); throw err; }
+    if (result && typeof result.then === 'function') return result.finally(end);
+    end();
+    return result;
+}
+
+// GET /history, /history/info, /history/picture (0.33.0). Query: game (skyrimse | skyrimvr, default the
+// active one); for /history also since (running number, default 0) and limit (1 to 5000, default 500).
+// Resolves to { status, body } with the body already a string, so the route writes its answer once.
+async function answerHistory(api, sub, query) {
+    if (!recorder) return { status: 503, body: JSON.stringify({ error: 'The change history is not running in this Vortex.' }) };
+    const params = new URLSearchParams(query || '');
+    const gameId = params.get('game') || skyrimGameId(api);
+    if (!SKYRIM_GAMES.includes(gameId)) return { status: 400, body: JSON.stringify({ error: `game must be one of ${SKYRIM_GAMES.join(', ')}.` }) };
+    if (sub === '/info') return { status: 200, body: JSON.stringify(await recorder.info(gameId)) };
+    if (sub === '/picture') {
+        let text;
+        try { text = await fs.promises.readFile(recorder.picturePath(gameId), 'utf8'); }
+        catch { return { status: 404, body: JSON.stringify({ error: `No starting picture for ${gameId} yet.` }) }; }
+        return { status: 200, body: text };
+    }
+    const num = (name, def) => {
+        const raw = params.get(name);
+        if (raw === null || raw === '') return def;
+        return /^\d+$/.test(raw) ? Number(raw) : NaN;
+    };
+    const since = num('since', 0);
+    const limit = num('limit', 500);
+    if (Number.isNaN(since) || Number.isNaN(limit) || limit < 1) {
+        return { status: 400, body: JSON.stringify({ error: 'since and limit must be whole numbers (limit at least 1).' }) };
+    }
+    return { status: 200, body: JSON.stringify(await recorder.readHistory(gameId, since, limit)) };
+}
+
 // Keeps web pages out. The only callers are Node programs (no Origin, JSON bodies, Host 127.0.0.1);
 // a browser page always adds an Origin on cross-site calls, can send text/plain without a preflight,
 // and a DNS-rebinding page arrives with a foreign Host. Returns null to let the request through.
@@ -1927,6 +2457,15 @@ function startServer(api) {
             return;
         }
 
+        // The game's mod categories (0.35.0): see getCategories. Read only, never dispatches.
+        const categoriesMatch = req.url.match(/^\/categories(?:\?(.*))?$/);
+        if (req.method === 'GET' && categoriesMatch) {
+            const r = getCategories(api, categoriesMatch[1]);
+            res.writeHead(r.status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(r.status === 200 ? { gameId: r.gameId, categories: r.categories } : { error: r.error }));
+            return;
+        }
+
         // Every profile for this game, live -- see getAllProfiles' own header comment for why this
         // is a separate call from /mods' own single active-profileId. Read-only, tiny payload (a
         // handful of profiles at most), so it gets the same short timeout budget as /health.
@@ -2063,7 +2602,7 @@ function startServer(api) {
                         res.end(JSON.stringify({ error: `No active profile found for game "${skyrimGameId(api)}".` }));
                         return;
                     }
-                    const results = setModsEnabledBatch(api, profileId, items);
+                    const results = inHistoryBatch('bridge-set-enabled-batch', () => setModsEnabledBatch(api, profileId, items));
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ ok: true, profileId, results }));
                 } catch (err) {
@@ -2239,7 +2778,7 @@ function startServer(api) {
                     return;
                 }
                 try {
-                    const results = await createModsBatch(api, skyrimGameId(api), mods);
+                    const results = await inHistoryBatch('bridge-create-batch', () => createModsBatch(api, skyrimGameId(api), mods));
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ ok: true, results }));
                 } catch (err) {
@@ -2295,7 +2834,7 @@ function startServer(api) {
                     return;
                 }
                 try {
-                    await removeMods(api, skyrimGameId(api), modIds);
+                    await inHistoryBatch(modIds.length > 1 ? 'bridge-remove' : null, () => removeMods(api, skyrimGameId(api), modIds));
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ ok: true }));
                 } catch (err) {
@@ -2339,6 +2878,19 @@ function startServer(api) {
         if (req.method === 'GET' && req.url === '/mods/deploy-all/progress') {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ...deployAllProgress, ...getSessionSignals(api), needToDeploy: getNeedToDeploy(api) }));
+            return;
+        }
+
+        // The change history for ModMender (0.33.0): see answerHistory and history.js. Read only.
+        const historyMatch = req.url.match(/^\/history(\/info|\/picture)?(?:\?(.*))?$/);
+        if (req.method === 'GET' && historyMatch) {
+            answerHistory(api, historyMatch[1] || '', historyMatch[2]).catch((err) => {
+                log('error', '[vortex-bridge] /history failed', err && err.message);
+                return { status: 500, body: JSON.stringify({ error: err && err.message }) };
+            }).then(({ status, body }) => {
+                res.writeHead(status, { 'Content-Type': 'application/json' });
+                res.end(body);
+            });
             return;
         }
 
@@ -2434,7 +2986,7 @@ function startServer(api) {
                     return;
                 }
                 try {
-                    const results = applyRuleChangesBatch(api, items);
+                    const results = inHistoryBatch('bridge-rules-apply-batch', () => applyRuleChangesBatch(api, items));
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ ok: true, results }));
                 } catch (err) {
@@ -2506,8 +3058,41 @@ function startServer(api) {
             return;
         }
 
+        // The undo calls (0.34.0) -- see the "Undo calls for ModMender" block above for what each does
+        // in Vortex. Every one answers { ok, ..., before, after } or { error } with a 4xx/5xx status.
+        // Body { profileId, modId, enable }.
+        if (req.method === 'POST' && req.url === '/profiles/mods/set-enabled') {
+            answerUndoRoute(req, res, '/profiles/mods/set-enabled', (body) => setModEnabledInProfile(api, body));
+            return;
+        }
+        // Body { profileId, pluginName, enabled }.
+        if (req.method === 'POST' && req.url === '/profiles/plugins/set-enabled') {
+            answerUndoRoute(req, res, '/profiles/plugins/set-enabled', (body) => setPluginEnabledInProfile(api, body));
+            return;
+        }
+        // Body { profileId, plugin, after } or { profileId, order: [names] }.
+        if (req.method === 'POST' && req.url === '/profiles/plugins/set-order') {
+            answerUndoRoute(req, res, '/profiles/plugins/set-order', (body) => setPluginOrderInProfile(api, body));
+            return;
+        }
+        // Body { profileId }. Waits for Vortex to finish the switch (it deploys).
+        if (req.method === 'POST' && req.url === '/profiles/switch') {
+            answerUndoRoute(req, res, '/profiles/switch', (body) => switchActiveProfile(api, body));
+            return;
+        }
+        // Body { archiveId, choices?, modId?, name? }. Waits for Vortex's installer to finish.
+        if (req.method === 'POST' && req.url === '/mods/install-archive') {
+            answerUndoRoute(req, res, '/mods/install-archive', (body) => installArchiveThroughVortex(api, body));
+            return;
+        }
+        // Body { modId, files: [{ path, from? | base64? }], overwrite? }.
+        if (req.method === 'POST' && req.url === '/mods/put-files') {
+            answerUndoRoute(req, res, '/mods/put-files', (body) => putFilesIntoMod(api, body));
+            return;
+        }
+
         res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Unknown route. Try GET /health, GET /rules/:modId, GET /mods, GET /downloads, GET /paths, GET /profiles, GET /plugins/:pluginName, POST /plugins/:pluginName/set-enabled, GET /health-check/settings, POST /health-check/settings, POST /rules/apply, POST /rules/apply-batch, POST /mods/set-attributes, POST /mods/set-archive-id, POST /mods/deploy, POST /mods/deploy-all, GET /mods/deploy-all/progress, GET /notifications, POST /mods/set-enabled,POST /mods/set-enabled-batch, POST /mods/remove, POST /mods/remove-record-only, POST /mods/create, POST /mods/create-batch, POST /downloads/register-local, POST /downloads/set-installed, POST /downloads/remove-record-only, POST /downloads/remove, POST /notify, or POST /plugin-updater/notify' }));
+        res.end(JSON.stringify({ error: 'Unknown route. Try GET /health, GET /rules/:modId, GET /mods, GET /categories, GET /downloads,GET /paths, GET /profiles, GET /plugins/:pluginName, POST /plugins/:pluginName/set-enabled, POST /profiles/mods/set-enabled, POST /profiles/plugins/set-enabled, POST /profiles/plugins/set-order, POST /profiles/switch, POST /mods/install-archive, POST /mods/put-files,GET /health-check/settings, POST /health-check/settings, POST /rules/apply, POST /rules/apply-batch, POST /mods/set-attributes, POST /mods/set-archive-id, POST /mods/deploy, POST /mods/deploy-all, GET /mods/deploy-all/progress, GET /notifications, GET /history, GET /history/info, GET /history/picture, POST /mods/set-enabled, POST /mods/set-enabled-batch, POST /mods/remove, POST /mods/remove-record-only, POST /mods/create, POST /mods/create-batch, POST /downloads/register-local, POST /downloads/set-installed, POST /downloads/remove-record-only, POST /downloads/remove, POST /notify, or POST /plugin-updater/notify' }));
     });
 
     const thisServer = server;
@@ -2569,7 +3154,15 @@ function main(context) {
         // merely "Vortex's own window opened". Filtered to the two Skyrim games; a
         // player who isn't even managing Skyrim right now should never have anything of this
         // extension's spawned in the background.
+        // The change history (0.33.0): watch from now on, and take the starting picture each time a game
+        // is opened (a non-Skyrim game stops it). A Skyrim game already open counts as opened.
+        startRecorder(context.api);
+        if (recorder && SKYRIM_GAMES.includes(rawActiveGameIdFromState(context.api.store.getState()))) {
+            recorder.onGameActivated(rawActiveGameIdFromState(context.api.store.getState()));
+        }
+
         context.api.events.on('gamemode-activated', (gameId) => {
+            if (recorder) recorder.onGameActivated(gameId);
             if (!SKYRIM_GAMES.includes(gameId)) return;
             triggerPluginModPacerCheck(context.api);
         });
@@ -2595,6 +3188,9 @@ main.__testables = {
     PORT_BUSY_MESSAGE, classifyPortHolder, EXTENSION_ID,
     getHealthCheckSettings, setHealthCheckSettings, setModArchiveIdAction,
     _resolveInstallPath, _resolveDownloadPath, _formatPathTemplate, removeDownloadAndFile,
+    startRecorder, getRecorder: () => recorder, inHistoryBatch,
+    setModEnabledInProfile, setPluginEnabledInProfile, setPluginOrderInProfile, switchActiveProfile,
+    installArchiveThroughVortex, putFilesIntoMod, profilePluginsFile,
 };
 
 module.exports = main;
