@@ -7,6 +7,7 @@ const http = require('http');
 
 const appConfig = require('./lib/app-config');
 const engine = require('./lib/plugin-updater-engine');
+const importFile = require('./lib/import-file');
 const checkLock = require('./lib/check-lock');
 const { detectSkyrimInstallPath } = require('./lib/skyrim-detect');
 const skyrimEdition = require('./lib/skyrim-edition');
@@ -212,6 +213,34 @@ function buildApp() {
         const row = await engine.downloadPlugin(req.params.id, { userAsked: true, how: require('./lib/download-log').HOWS[body.how] ? body.how : 'button', assetName: file, remember: body.remember === true }); // only the auto-download omits this
         if (!row) return res.status(404).json({ error: 'Unknown mod id.' });
         res.json(row);
+    });
+
+    // "Import file": the person fetched the mod themselves. The path comes from the file window opened HERE; a typed path is read only on a system with no such window.
+    // A name that does not look like the mod is asked about first: the picked path stays here until the answer ({ anyway } or { cancel }).
+    const importAsked = new Map(); // mod id -> the picked file waiting for "Install anyway"
+    app.post('/api/plugins/:id/import-file', async (req, res) => {
+        const id = req.params.id;
+        const body = req.body || {};
+        if (!engine.findRow(id)) return res.status(404).json({ error: 'Unknown mod id.' });
+        const asked = importAsked.get(id);
+        importAsked.delete(id);
+        if (body.cancel === true) return res.json({ ok: false, reason: 'cancelled' });
+        try {
+            let filePath = null;
+            if (body.anyway === true) filePath = asked || null;
+            else if (!engine.canImport(id)) return res.json({ ok: false, reason: 'not_available' });
+            else if (!importFile.canPick()) {
+                filePath = typeof body.path === 'string' && body.path.length < 2000 ? body.path.trim() : '';
+                if (!filePath) return res.json({ ok: false, reason: 'no_chooser' });
+            } else filePath = await importFile.pickFile({ initialDir: appConfig.loadConfig().downloadFolder });
+            if (!filePath) return res.json({ ok: false, reason: 'cancelled' });
+            const r = await engine.importDownloaded(id, filePath, { anyway: body.anyway === true });
+            if (r.reason === 'confirm') importAsked.set(id, filePath);
+            res.json({ ok: r.ok, reason: r.reason || null, row: r.row || null });
+        } catch (e) {
+            logUpdate(`${id}: import file failed (${e.message})`);
+            res.status(500).json({ error: e.message });
+        }
     });
 
     // "Get" on a release's extra file: only that file, only when the person presses it. Body: { name } (must be one the row lists).

@@ -234,6 +234,17 @@
   </div>
 </div>
 
+<!-- "Import file": the picked file's name does not look like the mod. Asked before anything changes. -->
+<div id="importAskOverlay" class="overlay" style="display:none">
+  <div class="card confirm-card" role="dialog" aria-labelledby="importAskText">
+    <p class="hint clamp3 disabled-text" id="importAskText" tabindex="0"></p>
+    <div class="inline" style="justify-content:flex-end;margin-top:14px">
+      <button id="importAskCancelBtn">Cancel</button>
+      <button class="primary" id="importAskOkBtn">Install anyway</button>
+    </div>
+  </div>
+</div>
+
 <!-- ModPacer 2.0, part 1: Add a mod (web/public/add-mod.js fills the body; one fixed-size card for all steps) and the small question the row menu asks. -->
 <div id="addModOverlay" class="overlay" style="display:none">
   <div class="card confirm-card add-mod-card" role="dialog" aria-labelledby="addModTitle">

@@ -167,11 +167,13 @@ const setupUi = (function () {
         const keyField = S.keyLast4
             ? `<input type="password" class="su-input" id="suKeyInput" placeholder="Saved (ends &hellip;${escapeHtml(S.keyLast4)}). Paste a new key to replace it" autocomplete="off">`
             : '<input type="password" class="su-input" id="suKeyInput" placeholder="Paste your key here, or skip" autocomplete="off">';
+        // Mod Organizer 2 has no Import file button, so it keeps the link wording.
+        const withoutKey = S.manager === 'mo2' ? 'Without it, you get a link to the mod page.' : 'Without it, download Nexus mods yourself and press <b>Import file</b>.';
         return `<h2>Final options</h2><p class="hint">You can change them later in Settings.</p>
             ${optionToggles()}
             <div class="su-lbl" style="margin-top:20px">Nexus Premium key (optional)</div>
             <div class="su-row">${keyField}<button data-su="check-key" id="suKeyCheckBtn"${S.keyLast4 ? '' : ' disabled'}>Check</button></div>
-            <div class="su-note">Premium users get automatic downloads. Without it, you get a link to the mod page. Find your key on <a href="https://www.nexusmods.com/" target="_blank" rel="noopener noreferrer">Nexus Mods</a> &gt; Account &gt; Site preferences &gt; API Keys. Scroll to the bottom to view your key.</div>
+            <div class="su-note">Premium users get automatic downloads. ${withoutKey} Find your key on <a href="https://www.nexusmods.com/" target="_blank" rel="noopener noreferrer">Nexus Mods</a> &gt; Account &gt; Site preferences &gt; API Keys. Scroll to the bottom to view your key.</div>
             <div id="suKeyStatus">${window.nexusKeyCheck.statusHtml(S.keyState, { inline: true })}</div>
             ${nav(back(), btn('next', flow.nextLabel(S.manager, S.index), 'primary'))}`;
     }

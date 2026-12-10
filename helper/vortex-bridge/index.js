@@ -236,6 +236,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { createRecorder, nativePluginIds } = require('./history.js');
+const { createLatencyWatch } = require('./latency.js');
 
 const PORT = Number(process.env.VB_TEST_PORT) || 59595; // arbitrary, unlikely to collide -- vortex-collection-tools' own server uses 4321. VB_TEST_PORT is for tests only (a real Vortex may be holding 59595)
 // The two Skyrim games Vortex manages under their own game ids. Every route follows whichever of the two
@@ -319,6 +320,7 @@ const OLD_COPY_MESSAGE = `The old "${OLD_EXTENSION_NAME}" extension is still ins
 let server = null;
 let signalTimer = null;
 let retryTimer = null;
+let latencyWatch = null; // slow calls, dropped calls and busy spells (latency.js)
 
 // Shared by every load of this extension inside one JavaScript context. When Vortex loads the
 // extension a second time, the new copy finds the first one's server here and takes the port over.
@@ -2274,6 +2276,7 @@ function stopServer() {
     clearInterval(signalTimer);
     retryTimer = null;
     signalTimer = null;
+    if (latencyWatch) { latencyWatch.stop(); latencyWatch = null; }
     if (server) {
         const closing = server;
         server = null;
@@ -2295,7 +2298,11 @@ function startServer(api) {
     }
     SHARED.stop = stopServer;
 
+    latencyWatch = createLatencyWatch({ log });
+    latencyWatch.start();
+    const watch = latencyWatch;
     server = http.createServer((req, res) => {
+        watch.watchRequest(req, res); // slow and dropped calls: see latency.js
         // Localhost-only by construction (bound to 127.0.0.1 below, never 0.0.0.0), and locked against
         // web pages: no CORS headers, exact Host, no Origin, JSON bodies only. Runs before any routing.
         const refusal = checkRequestGuard(req);
@@ -3191,6 +3198,7 @@ main.__testables = {
     startRecorder, getRecorder: () => recorder, inHistoryBatch,
     setModEnabledInProfile, setPluginEnabledInProfile, setPluginOrderInProfile, switchActiveProfile,
     installArchiveThroughVortex, putFilesIntoMod, profilePluginsFile,
+    createLatencyWatch,
 };
 
 module.exports = main;

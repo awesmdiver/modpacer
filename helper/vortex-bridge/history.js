@@ -56,6 +56,22 @@ function stableStringify(v) {
         .map((k) => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
 }
 
+// When two of a mod's rules are the same rule (0.36.1). Vortex's own ruleEqual (reducers/mods.ts) compares {type, reference}
+// with undefined values and archiveId, description and instructions left out of the reference. On top of that, idHint
+// (a lookup shortcut Vortex fills in for itself) and a versionMatch of "*" (any version: says no more than none at all):
+// Vortex re-saves every rule of a mod with only those changed, which the whole-rule compare recorded as hundreds of
+// removed+added pairs in one batch. Kept identical to ModRewind's lib/rule-key.js so the two agree.
+function ruleKey(rule) {
+    if (!rule || typeof rule !== 'object') return '';
+    const ref = { ...(rule.reference || {}) };
+    delete ref.archiveId; delete ref.description; delete ref.instructions; delete ref.idHint;
+    if (ref.versionMatch === '*') delete ref.versionMatch;
+    const sorted = (o) => (o && typeof o === 'object' && !Array.isArray(o)
+        ? Object.keys(o).sort().reduce((a, k) => { a[k] = sorted(o[k]); return a; }, {})
+        : o);
+    return JSON.stringify({ type: rule.type, reference: sorted(ref) });
+}
+
 const has = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const nn = (v) => (v === undefined ? null : v);
 
@@ -247,8 +263,8 @@ function diffOneMod(id, before, after, base) {
     if (changed) {
         entries.push({ ...base, kind: 'updated', modId: id, modName: after.name, source: after.source, before: summary(before), after: summary(after) });
     }
-    const beforeRules = new Map(before.rules.map((r) => [stableStringify(r), r]));
-    const afterRules = new Map(after.rules.map((r) => [stableStringify(r), r]));
+    const beforeRules = new Map(before.rules.map((r) => [ruleKey(r), r]));
+    const afterRules = new Map(after.rules.map((r) => [ruleKey(r), r]));
     for (const [k, r] of beforeRules) {
         if (!afterRules.has(k)) entries.push({ ...base, kind: 'ruleRemoved', modId: id, modName: after.name, source: after.source, before: r, after: null });
     }
@@ -991,4 +1007,4 @@ function createRecorder(opts) {
     };
 }
 
-module.exports = { createRecorder, buildPicture, diffPictures, diffPlugins, nativePluginIds, cleanUrl, modSource, extractMod, readLastSeq };
+module.exports = { ruleKey, createRecorder, buildPicture, diffPictures, diffPlugins, nativePluginIds, cleanUrl, modSource, extractMod, readLastSeq };

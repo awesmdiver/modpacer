@@ -7,7 +7,7 @@ Easily install new mods and keep them on pace with updates. This page answers co
 The top of the page has tiles that count your mods. Click one to jump to its section.
 
 - **Updates ready:** Mods you have that have a newer version. Click **Update** on one, or **Update all**.
-- **Download from Nexus:** Mods where the new version is only on Nexus. ModPacer opens the Nexus page for you. (If you add a Nexus Premium key, ModPacer can download them for you!)
+- **Needs you:** Mods ModPacer can't update by itself, for example ones only on Nexus. With Vortex, download the file yourself, then click **Import file**. With Mod Organizer 2, ModPacer opens the Nexus page for you. (If you add a Nexus Premium key, ModPacer can download Nexus mods for you!)
 - **Up to date:** Mods that are already on the latest version.
 - **Not installed:** Mods in the catalog that you don't have yet. Click **Install** on one, or **Install all**.
 - **Disabled:** Mods you turned off in your mod manager. This tile only shows if you have at least one disabled mod and **Ignore disabled mods** is turned on in your **Settings**.

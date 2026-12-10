@@ -209,9 +209,86 @@ function pickRowParts(row) {
     if (!open) return { action: `<button data-action="choose-file" data-id="${id}"${batchRunning ? ' disabled' : ''}>Choose file</button>${howMany}${waiting}`, below: '' };
     const opts = files.map((f) => `<label class="pick-opt"><input type="radio" name="pick-${id}" value="${escapeHtml(f.name)}" data-pick-file="${id}"${chosen === f.name ? ' checked' : ''}><span class="fn">${escapeHtml(f.name)}</span><span class="sz">${escapeHtml(fileSizeText(f.size))}</span></label>`).join('');
     return {
-        action: `<button class="primary" data-action="update-chosen" data-id="${id}"${chosen && !batchRunning ? '' : ' disabled'}>Update</button>${howMany}${waiting}`,
+        action: `<button class="primary" data-action="update-chosen" data-id="${id}"${chosen && !batchRunning ? '' : ' disabled'}>${row.notInstalled ? 'Install' : 'Update'}</button>${howMany}${waiting}`,
         below: `<div class="picker">${opts}<label class="pick-remember"><input type="checkbox" data-pick-remember="${id}"${pickRemember.has(row.id) ? ' checked' : ''}><span>Remember my choice</span></label></div>`,
     };
+}
+// "Import file" (Vortex): a mod the person had to download themselves. The server opens the file window; with none (some desktops) the path is typed under the row.
+const importBusy = new Set(); // the file window is open, or the picked file is being copied in
+const importTyping = new Map(); // mod id -> the path typed so far
+const NEXUS_IMPORT_LINE = 'Download from Nexus, then press <b>Import file</b>.<br>Have Nexus Premium? Add your API key in <b>Settings</b> for automatic downloads.';
+function importButton(row) {
+    const work = updateWorkHtml(row);
+    if (work) return work;
+    const off = downloadFolderMissing || batchRunning || importBusy.has(row.id);
+    const title = downloadFolderMissing ? ' title="Pick a download folder in Settings first"' : '';
+    return `<button class="primary" data-action="import-file" data-id="${escapeHtml(row.id)}"${off ? ' disabled' : ''}${title}>Import file</button>`;
+}
+function importPathLine(row) {
+    if (!importTyping.has(row.id)) return '';
+    const id = escapeHtml(row.id);
+    return `<div class="ni-same" style="grid-column:1 / -1"><span class="ni-same-q">Full file path:</span><span class="ni-same-btns"><input type="text" class="import-path" data-id="${id}" value="${escapeHtml(importTyping.get(row.id))}" size="40" spellcheck="false" aria-label="File path"><button class="primary" data-action="import-typed" data-id="${id}">Import file</button><button class="btn-muted" data-action="import-cancel" data-id="${id}">Cancel</button></span></div>`;
+}
+document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t && t.classList && t.classList.contains('import-path')) importTyping.set(t.dataset.id, t.value);
+});
+function askImportAnyway(title) {
+    const text = `This file doesn't look like ${title}.`;
+    return new Promise((resolve) => {
+        const overlay = $('importAskOverlay');
+        const p = $('importAskText');
+        p.textContent = text; p.title = text; // clamped to three lines: the full text is the tooltip
+        overlay.style.display = 'flex';
+        const done = (v) => {
+            overlay.style.display = 'none';
+            document.removeEventListener('keydown', onKey, true);
+            overlay.onclick = $('importAskCancelBtn').onclick = $('importAskOkBtn').onclick = null;
+            resolve(v);
+        };
+        const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); done(false); } };
+        document.addEventListener('keydown', onKey, true);
+        overlay.onclick = (e) => { if (e.target === overlay) done(false); };
+        $('importAskCancelBtn').onclick = () => done(false);
+        $('importAskOkBtn').onclick = () => done(true);
+        $('importAskCancelBtn').focus();
+    });
+}
+// Picks the file, then goes the way a download that just finished goes: the switched-off question, the confirm card or the FOMOD screen (a mod new to Vortex installs at once).
+async function importFileClick(id, body = {}) {
+    if (importBusy.has(id)) return;
+    importBusy.add(id);
+    if (lastRenderedState) renderPlugins(lastRenderedState);
+    const url = `/api/plugins/${encodeURIComponent(id)}/import-file`;
+    const before = ((lastRenderedState && lastRenderedState.rows) || []).find((r) => r.id === id);
+    const isNew = !!(before && before.notInstalled);
+    let reply = null;
+    try {
+        reply = await api('POST', url, body);
+        if (reply && reply.reason === 'confirm') {
+            const yes = await askImportAnyway((reply.row && reply.row.title) || id);
+            reply = await api('POST', url, yes ? { anyway: true } : { cancel: true });
+        }
+    } catch { reply = null; } finally { importBusy.delete(id); }
+    if (reply && reply.reason === 'no_chooser') importTyping.set(id, '');
+    else if (reply && reply.ok) importTyping.delete(id);
+    await refreshState();
+    if (!reply || !reply.ok) return; // cancelled, or the row says why
+    dropLeftover();
+    let row = reply.row;
+    for (let i = 0; i < 2 && row && row.status === 'downloaded' && !row.updatePreview; i++) { // "can Update" may need a moment with Vortex
+        const st = await api('GET', '/api/state');
+        row = ((st && st.rows) || []).find((x) => x.id === id) || row;
+    }
+    await refreshState();
+    if (!row || row.status !== 'downloaded' || !row.updatePreview) return; // the row says why, with its button
+    if (row.isFomod) {
+        let gate = 'cancel';
+        markWorking([id]);
+        try { gate = await disabledGate([id]); } finally { workingDone([id], { render: gate === 'cancel' }); }
+        if (gate !== 'cancel') await pickOptionsClick(id);
+    } else if (isNew) await runSingleUpdate(id);
+    else await startUpdate(id);
 }
 // The quiet line for a release's extra file(s).
 function extrasHtml(row) {
@@ -611,7 +688,9 @@ function renderRow(row) {
             + (inProgress.bar != null ? `<div class="bar"><i style="width:${inProgress.bar}%"></i></div>` : '');
     } else if (row.noDownload && row.status === 'update_available') {
         // a LoversLab page: the download needs the person signed in and clicking the site's own button, so the only action is to open the page
-        action = webUrl(row.externalUrl) ? `<button class="primary" data-action="open-link" data-url="${escapeHtml(webUrl(row.externalUrl))}">Open page</button>` : '';
+        // With Vortex the person then imports what they downloaded; the page is the icon above.
+        if (currentManager !== 'mo2' && !row.isProgram) action = importButton(row);
+        else action = webUrl(row.externalUrl) ? `<button class="primary" data-action="open-link" data-url="${escapeHtml(webUrl(row.externalUrl))}">Open page</button>` : '';
     } else if (row.isApplication) {
         action = appAction(row);
         if (row.status === 'update_available' && row.tracked.appNone && row.tracked.kind !== 'folder') changesHtml += `<div class="muted">${escapeHtml(APP_NONE_LINE)}</div>`;
@@ -668,7 +747,10 @@ function renderRow(row) {
         const words = linkOutOfDateWords(row);
         changesHtml = `<div class="changes link-ood"><span class="link-ood-long">${escapeHtml(words.long)}</span><span class="link-ood-short">${escapeHtml(words.short)}</span></div>`;
     } else if (row.status === 'needs_you') {
-        if (row.urlKind === 'nexus') {
+        if (currentManager !== 'mo2' && !row.isProgram) {
+            action = importButton(row);
+            if (row.urlKind === 'nexus') changesHtml = `<div class="changes">${NEXUS_IMPORT_LINE}</div>`;
+        } else if (row.urlKind === 'nexus') {
             action = `<button data-action="open-link"${visitAttr(row)} data-url="${escapeHtml(webUrl(row.externalUrl))}">Open on Nexus</button>`;
             changesHtml = `<div class="changes">Nexus only allows automatic downloads for Premium members. Add your API key in <b>Settings</b>, or download it directly from Nexus.</div>`;
         } else {
@@ -722,6 +804,7 @@ function renderRow(row) {
 
     // Installed, but SkyrimNet's registry does not list it yet (its files are in an enabled mod, or a folder named for it): the one warning line.
     if (row.notRegisteredYet) changesHtml += `<div class="req-warn">&#9888;&#65039; ${escapeHtml(row.notRegisteredYet)}</div>`;
+    changesHtml += importPathLine(row);
     changesHtml += dummyAskLine(row);
     changesHtml += trackedLine(row);
     return `<div class="row${modCovers.rowClass()}" data-row-id="${escapeHtml(row.id)}">
@@ -1215,7 +1298,9 @@ function notInstalledAction(row) {
         if (row.updatePreview) return `<button class="primary" data-action="update" ${idAttr}${batchRunning ? ' disabled' : ''}>Install</button>`;
         return noUpdateLine(row);
     }
+    if (!mo2 && row.status === 'needs_you' && row.releaseChoice) return updateWorkHtml(row) || pickRowParts(row).action;
     if (row.status === 'needs_you' || (row.urlKind === 'nexus' && !nexusKeySet)) {
+        if (!mo2) return importButton(row);
         return webUrl(row.externalUrl) ? `<button data-action="open-link"${visitAttr(row)} data-url="${escapeHtml(webUrl(row.externalUrl))}">Open on Nexus</button>` : '';
     }
     if (!hasDownload(row)) return ''; // neither GitHub nor Nexus: only the Mod page link
@@ -1236,7 +1321,10 @@ function renderNotInstalledRow(row) {
     const prog = programNote(row);
     const have = haveQuestion(row);
     const trk = trackedLine(row);
-    const more = (tag || desc || req || same || reg || prog || have || trk) ? `<div class="ni-more">${tag}${desc}${prog}${reg}${req}${same}${have}${trk}</div>` : '';
+    const vortexNeeds = currentManager !== 'mo2' && row.status === 'needs_you' && !row.isProgram;
+    const pick = vortexNeeds && row.releaseChoice ? pickRowParts(row).below : '';
+    const imp = (vortexNeeds && !row.releaseChoice && row.urlKind === 'nexus' ? `<div class="changes">${NEXUS_IMPORT_LINE}</div>` : '') + pick + importPathLine(row);
+    const more = (tag || desc || req || same || reg || prog || have || trk || imp) ? `<div class="ni-more">${tag}${desc}${prog}${reg}${req}${same}${have}${trk}${imp}</div>` : '';
     const action = notInstalledAction(row);
     const newDate = row.isNew ? formatReleaseDate(row.firstPublished) : ''; // a New mod shows the day it was first published on the Hub
     const newStatus = row.isNew && !/class="st"/.test(action) ? statHtml('info', 'New') : ''; // the status word, unless the row is already showing its own (Downloading...)
@@ -1458,7 +1546,7 @@ function renderPlugins(state) {
     $('summary').innerHTML = [
         newRows.length > 0 ? tile('new', 'new', 'Show the mods that are new on the Hub', newRows.length, 'New') : '',
         tile('upd', updates.length > 0 ? 'updates' : '', 'Show the mods that have updates', updates.length, `${plural(updates.length, 'Update', 'Updates')} ready`),
-        tile('nx', needsYou.length > 0 ? 'nexus' : '', 'Show the mods you need to download from Nexus', needsYou.filter((r) => !r.linkOutOfDate).length, 'Download from Nexus'),
+        tile('nx', needsYou.length > 0 ? 'nexus' : '', 'Show the mods that need you', needsYou.filter((r) => !r.linkOutOfDate).length, 'Needs you'),
         tile('ok', upToDate.length > 0 ? 'uptodate' : (notOnHubAll.length > 0 ? 'nothub' : ''), 'Show the mods that are up to date', upToDateCount, 'Up to date'),
         disabledRows.length > 0 ? tile('dis', 'disabled', 'Show your disabled mods', disabledRows.length, 'Disabled') : '', // only with Ignore disabled mods on and at least one disabled mod
         state.notInstalledState === 'unreadable' ? '' : tile('ni', 'notinstalled', 'Show the mods that are not installed', niCounted.length, 'Not installed'),
@@ -1496,7 +1584,7 @@ function renderPlugins(state) {
         }
         html += sectionHtml('updates', 'Updates', ofText(fUpdates, updates), fUpdates, updateAllHtml, fUpdates.map(renderRow).join(''));
     }
-    if (fNeedsYou.length > 0) html += groupHeader('Download from Nexus', fNeedsYou, 'nexus') + fNeedsYou.map(renderRow).join('');
+    if (fNeedsYou.length > 0) html += groupHeader('Needs you', fNeedsYou, 'nexus') + fNeedsYou.map(renderRow).join('');
     if (fUpToDate.length > 0) html += sectionHtml('uptodate', 'Up to date', ofText(fUpToDate, upToDate), fUpToDate, '', fUpToDate.map(renderRow).join(''));
     if (fNotOnHub.length > 0) html += sectionHtml('nothub', 'Not on the Hub', ofText(fNotOnHub, notOnHubAll), fNotOnHub, '', fNotOnHub.map(renderRow).join('')); // closed until the person opens it; nothing drawn when there are none
     if (fDisabled.length > 0) html += sectionHtml('disabled', 'Disabled', ofText(fDisabled, disabledSorted), fDisabled, '', fDisabled.map(renderRow).join('')); // closed until the person opens it; nothing drawn when there are none
@@ -1625,6 +1713,16 @@ document.addEventListener('click', async (e) => {
     } else if (action === 'folder-update') {
         e.preventDefault();
         await folderUpdateClick(el.dataset.id);
+    } else if (action === 'import-file') {
+        e.preventDefault();
+        await importFileClick(el.dataset.id);
+    } else if (action === 'import-typed') {
+        e.preventDefault();
+        await importFileClick(el.dataset.id, { path: importTyping.get(el.dataset.id) || '' });
+    } else if (action === 'import-cancel') {
+        e.preventDefault();
+        importTyping.delete(el.dataset.id);
+        if (lastRenderedState) renderPlugins(lastRenderedState);
     } else if (action === 'choose-file') {
         e.preventDefault();
         pickOpen.add(el.dataset.id);
