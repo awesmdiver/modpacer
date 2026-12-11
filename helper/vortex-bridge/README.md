@@ -43,10 +43,12 @@ closing Vortex, no stale reads.
 This is a plain, unbuilt extension (no compile step). Two ways to install:
 
 **Option 1: Through Vortex (easiest)**
-1. Open Vortex and go to Settings > Extensions.
-2. Click "Install from File" and choose `vortex-bridge.zip` (from the Vortex Collection
-   Tools release).
+1. In Vortex, click **Home**, then **Extensions**.
+2. Drag `vortex-bridge.zip` (from the Vortex Collection Tools release) onto the **Drop File(s)**
+   box at the bottom of the page.
 3. Restart Vortex.
+
+Updating? Remove the old **Vortex Bridge** on that page and restart Vortex first.
 
 **Option 2: Manual install**
 1. Extract `vortex-bridge.zip` to get the `vortex-bridge` folder.

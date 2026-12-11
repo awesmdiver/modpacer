@@ -110,7 +110,7 @@ static class Launcher
 
         Application.EnableVisualStyles();
         BuildTray();
-        OpenPage();
+        OpenPageUnlessOpen();
         ShowFirstStartNotice();
 
         // If the server ever ends on its own, the icon goes away with it.
@@ -193,6 +193,27 @@ static class Launcher
         try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
     }
 
+    // The opening this program does by itself on a start (after the installer, a restart, an update): the server says whether a page left open
+    // has checked in, and then none is opened (that page reloads itself). Off the tray's thread, since the answer can take a minute for a hidden
+    // tab. Clicks (Open ModPacer, double-click, a second launch) go straight to OpenPage.
+    static void OpenPageUnlessOpen()
+    {
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MODPACER_NO_BROWSER"))) return;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(url + "api/page-open");
+                req.Timeout = 90000;
+                using (var res = req.GetResponse())
+                using (var r = new StreamReader(res.GetResponseStream()))
+                    if (r.ReadToEnd().Contains("\"open\":true")) return;
+            }
+            catch { /* no answer: open it, as before */ }
+            if (!stopping) OpenPage();
+        });
+    }
+
     static void CheckNow()
     {
         ThreadPool.QueueUserWorkItem(delegate
@@ -248,7 +269,8 @@ static class Launcher
         catch { return null; }
     }
 
-    // Starts this install's own server for one purpose: it finds the port taken, shows the "already running" page and ends. Not tied to the tray.
+    // Starts this install's own server for one purpose: it shows the "already running" page and ends. Not tied to the tray, so it is told never to take
+    // the port itself (MODPACER_NOTICE_ONLY): the other copy can be gone by the time it looks.
     static void TellAnotherCopyIsRunning()
     {
         try
@@ -260,6 +282,7 @@ static class Launcher
                 WorkingDirectory = installDir, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
             };
             psi.EnvironmentVariables["PORT"] = port.ToString();
+            psi.EnvironmentVariables["MODPACER_NOTICE_ONLY"] = "1";
             Process.Start(psi);
         }
         catch { OpenPage(); }

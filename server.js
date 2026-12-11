@@ -104,6 +104,18 @@ function buildApp() {
         res.json({ app: 'modpacer', ok: true, version: APP_VERSION });
     });
 
+    // An open page checks in here; the tray program asks the second route before it opens a page by itself (lib/page-open.js).
+    app.locals.pageOpen = require('./lib/page-open').createPageOpen();
+    app.post('/api/alive', (req, res) => {
+        app.locals.pageOpen.pageSeen();
+        res.json({ served: app.locals.pageOpen.instance });
+    });
+    app.get('/api/page-open', async (req, res) => {
+        const open = await app.locals.pageOpen.waitForPage();
+        if (open) logArea('start', 'a ModPacer page was already open; not opening another');
+        res.json({ open });
+    });
+
     // A mod's cover picture and description from the Plugin Hub (queue: show-each-mods-cover-picture-and-description-from-the-hub). The page asks for
     // these only for rows that are on screen. GET only, behind the same Host / Origin check as every route; the picture is ModPacer's own saved small
     // copy, so the page never loads a picture from the internet. Not found / not allowed / not loadable are all just a 404 with nothing in it.
@@ -1065,6 +1077,8 @@ function startNoticePage(message, runningUrl, lingerMs) {
     const page = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ModPacer</title><link rel="icon" type="image/png" href="favicon.png"><link rel="stylesheet" href="style.css"></head><body><div class="card"><h1>ModPacer</h1><div class="req-warn">&#9888;&#65039; ${escapeHtmlText(message)}</div>${runningUrl ? `<p><a href="${escapeHtmlText(runningUrl)}">Open the copy that is running</a></p>` : ''}</div></body></html>`;
     let fetched = false; let closeTimer = null;
     const server = http.createServer(app);
+    // Open connections are cut too: close() alone waits for them, and a browser's spare one would keep this process (which has no tray icon) running.
+    const end = () => { server.close(); server.closeAllConnections(); };
     app.use((req, res, next) => {
         res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
         res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1072,14 +1086,14 @@ function startNoticePage(message, runningUrl, lingerMs) {
     });
     app.get('/', (req, res) => {
         res.type('html').send(page);
-        if (!fetched) { fetched = true; closeTimer = setTimeout(() => server.close(), lingerMs); }
+        if (!fetched) { fetched = true; closeTimer = setTimeout(end, lingerMs); }
     });
     app.get('/style.css', (req, res) => res.sendFile(path.join(pub, 'style.css')));
     app.get('/favicon.png', (req, res) => res.sendFile(path.join(pub, 'favicon.png')));
     return new Promise((resolve) => {
         server.listen(0, LISTEN_HOST, () => {
             const url = `http://127.0.0.1:${server.address().port}/`;
-            const maxTimer = setTimeout(() => server.close(), 60000);
+            const maxTimer = setTimeout(end, 60000);
             server.on('close', () => { clearTimeout(maxTimer); if (closeTimer) clearTimeout(closeTimer); });
             resolve({ url, server, close: () => new Promise((r) => { server.close(r); server.closeAllConnections && server.closeAllConnections(); }) });
         });
@@ -1096,6 +1110,24 @@ function openBrowser(url) {
     child.unref();
 }
 
+// This copy cannot be the one that runs: say so (log, console, a short-lived page) and end. Nothing is closed or taken over; the page that opens says
+// it, since the copy holding the port may be an older one that cannot.
+async function tellAlreadyRunning(running) {
+    const outcome = describePortConflict(PORT, !!running, running && running.version);
+    console.log(outcome.message);
+    logArea('start', outcome.message);
+    try {
+        const lingerMs = Number(process.env.MODPACER_NOTICE_LINGER_MS) || 15000;
+        const notice = await startNoticePage(outcome.message, outcome.openUrl, lingerMs);
+        console.log(`Notice page: ${notice.url}`);
+        openBrowser(notice.url);
+        notice.server.on('close', () => process.exit(outcome.exitCode));
+    } catch {
+        if (outcome.openUrl) openBrowser(outcome.openUrl);
+        process.exit(outcome.exitCode);
+    }
+}
+
 if (require.main === module) {
     // Written on every real run, interactive or --check -- see helper-pointer.js's own header
     // comment for why this always happens up front, before branching into either mode below.
@@ -1108,6 +1140,11 @@ if (require.main === module) {
             console.error(`[modpacer] ${e && e.message ? e.message : e}`);
             process.exitCode = 1;
         }).then(() => process.exit(process.exitCode || 0));
+    } else if (process.env.MODPACER_NOTICE_ONLY) {
+        // Started by the tray program only to say that another version is running (launcher: TellAnotherCopyIsRunning). It has no tray icon and nothing
+        // ties it to one, so it must never become the server: if that other copy has gone by now, it just ends.
+        logStart('window', PORT);
+        pingModPacer(PORT).then((running) => (running ? tellAlreadyRunning(running) : process.exit(0)));
     } else {
         logStart('window', PORT);
         engine.startFresh(); // start fresh: forget unfinished-update bookkeeping; start-up only reads, never cleans up or retries
@@ -1123,7 +1160,8 @@ if (require.main === module) {
         server.on('listening', () => {
             console.log(`ModPacer running at http://127.0.0.1:${PORT}`);
             printStartupNotice();
-            openBrowser(`http://127.0.0.1:${PORT}/`);
+            // Not at once: a page left open gets a moment to check in, and then no second one opens. (MODPACER_NO_BROWSER: the tray program does this itself.)
+            if (!process.env.MODPACER_NO_BROWSER) app.locals.pageOpen.waitForPage().then((open) => { if (!open) openBrowser(`http://127.0.0.1:${PORT}/`); });
         });
         server.on('error', async (err) => {
             logArea('error', `the server could not start: ${err.code || err.message}`);
@@ -1132,21 +1170,7 @@ if (require.main === module) {
                 process.exitCode = 1;
                 return;
             }
-            const running = await pingModPacer(PORT);
-            const outcome = describePortConflict(PORT, !!running, running && running.version);
-            console.log(outcome.message);
-            logArea('start', outcome.message);
-            // Nothing is closed or taken over. The page that opens says it, since the copy holding the port may be an older one that cannot.
-            try {
-                const lingerMs = Number(process.env.MODPACER_NOTICE_LINGER_MS) || 15000;
-                const notice = await startNoticePage(outcome.message, outcome.openUrl, lingerMs);
-                console.log(`Notice page: ${notice.url}`);
-                openBrowser(notice.url);
-                notice.server.on('close', () => process.exit(outcome.exitCode));
-            } catch {
-                if (outcome.openUrl) openBrowser(outcome.openUrl);
-                process.exit(outcome.exitCode);
-            }
+            await tellAlreadyRunning(await pingModPacer(PORT));
         });
     }
 }

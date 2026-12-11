@@ -102,6 +102,23 @@ function modSource(mod, gameId, downloads) {
     return 'unknown';
 }
 
+// What tells a new version of a mod from another mod (0.38.0): the attributes Vortex's own grouping reads
+// (mod_management/util/modGrouping.ts) plus the archive's md5 and size. Copied as Vortex stores them
+// (types/IMod.ts; newestFileId is also the string 'unknown', checkModsVersion.ts), and left out when Vortex has
+// none. The Nexus page number is already in `source.modId`. Deliberately not in FIELDS: a change to one of these
+// alone is never a history entry (every update check rewrites newestFileId, and an older Bridge's last-state
+// has none of them).
+const VERSION_KEYS = ['logicalFileName', 'newestFileId', 'fileMD5', 'fileSize'];
+
+function versionKeys(attributes) {
+    const out = {};
+    for (const k of VERSION_KEYS) {
+        const v = attributes[k];
+        if (v !== undefined && v !== null && v !== '') out[k] = v;
+    }
+    return out;
+}
+
 // The parts of a mod record the history keeps. installerChoices is copied word for word (or null).
 function extractMod(mod, id, gameId, downloads) {
     const a = (mod && mod.attributes) || {};
@@ -116,11 +133,15 @@ function extractMod(mod, id, gameId, downloads) {
         installerChoices: a.installerChoices === undefined ? null : a.installerChoices,
         rules: Array.isArray(mod && mod.rules) ? mod.rules : [],
         state: nn(mod && mod.state),
+        ...versionKeys(a),
     };
 }
 
 function summary(m) {
-    return m ? { version: m.version, archiveId: m.archiveId, archiveName: m.archiveName, fileId: m.fileId, installerChoices: m.installerChoices } : null;
+    if (!m) return null;
+    const out = { version: m.version, archiveId: m.archiveId, archiveName: m.archiveName, fileId: m.fileId, installerChoices: m.installerChoices };
+    for (const k of VERSION_KEYS) if (m[k] !== undefined) out[k] = m[k];
+    return out;
 }
 
 function enabledMap(profile) {

@@ -1,6 +1,6 @@
 {
   "name": "modpacer",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "license": "GPL-3.0-only",
   "description": "Easily install new mods and keep them on pace with updates.",

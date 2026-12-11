@@ -15,9 +15,8 @@
 ;
 ; LAYOUT: flat, like the zip: ModPacer.exe (the tray program) beside server.js, runtime\, lib\, web\, node_modules\, helper\, tools\.
 ;
-; UPDATING: running a newer installer over an existing install closes the running ModPacer (only the ModPacer.exe that runs from THIS folder;
-; its Node server is tied to it and ends with it; never "every node"), replaces the program files and leaves config.json, state.json, the caches and
-; the logs alone.
+; UPDATING: running a newer installer over an existing install closes every running ModPacer (close-modpacer.ps1; never "every node"), replaces
+; the program files and leaves config.json, state.json, the caches and the logs alone. Uninstalling closes them too.
 ;
 ; UNINSTALLING: removes the program, the shortcuts and the Start-with-Windows entry, then asks once whether to also delete the settings (default No).
 ;
@@ -110,16 +109,21 @@ Page custom OptionsPageCreate OptionsPageLeave
 
 !insertmacro MUI_LANGUAGE "English"
 
-; ---- shared by the install and the uninstall: close a running ModPacer that runs from THIS folder ----
-; Only what belongs to THIS install, identified by its full path and never by a name pattern: the tray program at $INSTDIR\ModPacer.exe and the Node
-; server at $INSTDIR\runtime\node.exe (the server normally ends with the tray program through its Windows job object, but one left behind by an
-; older start, or started by start.bat, would keep the port and the files). No other node.exe on the PC is ever touched. ModPacer has no quit route
-; to ask politely through, so both are ended directly; the script then waits up to five seconds for them to be gone. If something is still there
-; (or the check itself could not run), the person chooses Retry or Cancel, the usual way for files in use. Silent runs cancel.
+; ---- shared by the install and the uninstall: close a running ModPacer ----
+; A real run closes every running ModPacer, from any folder; a test (/TESTROOT) only ever the one in its own folder. Which processes count, and how they
+; are ended, is close-modpacer.ps1 (carried inside the installer, run from its temp folder). ModPacer has no quit route to ask politely through. If
+; something is still there afterwards (or the script could not run), the person chooses Retry or Cancel, the usual way for files in use. Silent runs cancel.
 !macro StopRunningApp
     DetailPrint "Closing ${MP_NAME}..."
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\close-modpacer.ps1" "${__FILEDIR__}\close-modpacer.ps1"
+    StrCpy $1 ""
+    ${If} $TESTROOT == ""
+        StrCpy $1 "-Everywhere"
+    ${EndIf}
     stoptry:
-    nsExec::Exec `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ids = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and (($$_.ExecutablePath -eq '$INSTDIR\${MP_EXE}') -or ($$_.ExecutablePath -eq '$INSTDIR\runtime\node.exe')) } | ForEach-Object { $$_.ProcessId }); foreach ($$i in $$ids) { Stop-Process -Id $$i -Force -ErrorAction SilentlyContinue }; for ($$n = 0; $$n -lt 10; $$n++) { if (-not (@($$ids | Where-Object { Get-Process -Id $$_ -ErrorAction SilentlyContinue }))) { exit 0 }; Start-Sleep -Milliseconds 500 }; exit 1"`
+    ; "$INSTDIR\." so a folder that is a drive root cannot end the argument with \" and swallow what follows
+    nsExec::Exec `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\close-modpacer.ps1" -InstallDir "$INSTDIR\." $1`
     Pop $0
     ${If} $0 != 0
         MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${MP_NAME} is still running and couldn't be closed.$\r$\n$\r$\nQuit it from its icon by the clock, then choose Retry." /SD IDCANCEL IDRETRY stoptry
@@ -395,6 +399,7 @@ Section "Uninstall"
             Delete "$INSTDIR\browser-helper.json.*" ; a save cut short
             Delete "$INSTDIR\dummy-masters.json"
             Delete "$INSTDIR\nexus-current.json"
+            Delete "$INSTDIR\page-last-seen.json" ; when an open page last checked in (lib/page-open.js)
             Delete "$INSTDIR\tray-notice-shown" ; the tray program's "first start" flag (launcher: NoticeFlagName)
             RMDir /r "$INSTDIR\cache"
             RMDir /r "$INSTDIR\logs"
